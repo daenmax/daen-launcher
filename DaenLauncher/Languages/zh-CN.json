@@ -516,6 +516,7 @@
   "Tools.Replace.Delete": "删除",
   "Tools.Replace.Custom": "自定义",
   "Tools.Replace.ErrEmpty": "查找内容不能为空",
+  "Tools.Replace.Hint": "写法提示：自定义框里 \\n 表示换行、\\t 表示制表符、\\\\ 表示一个反斜杠。查找内容写 \\n 时，输入里的真实换行和字面量 \\n 都能匹配到（例如要把文本里的 \\n\\n 换成真正的换行：查找内容填 \\n\\n，替换为选“换行”）。",
   "Tools.Case.Upper": "全部大写",
   "Tools.Case.Lower": "全部小写",
   "Tools.Reverse.All": "前后颠倒",
@@ -746,17 +747,5 @@
   "About.Update.DirNotWritable": "程序所在目录不可写，无法自动更新。请手动下载新版本替换",
   "About.Update.BackgroundDownloading": "正在后台下载更新 {0}… {1}%",
   "About.Update.BackgroundDownloadingUnknown": "正在后台下载更新 {0}…",
-  "Tools.Qr.ErrTooLong": "内容过长，超出二维码容量（约 2900 字节），请缩短内容或降低纠错级别",
-  "Tools.CtxMenu": "Win11菜单风格切换",
-  "Tools.CtxMenu.Desc": "在 Win11 新版右键菜单和 Win10 经典右键菜单之间切换。原理是修改注册表键 HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}，切换后需要重启资源管理器才能生效（桌面会短暂消失再自动出现，属正常现象）",
-  "Tools.CtxMenu.CurrentWin11": "当前：Win11 新版菜单",
-  "Tools.CtxMenu.CurrentWin10": "当前：Win10 经典菜单",
-  "Tools.CtxMenu.RestartExplorer": "切换后立即重启资源管理器",
-  "Tools.CtxMenu.ToWin10": "切换为 Win10 经典菜单",
-  "Tools.CtxMenu.ToWin11": "恢复 Win11 新版菜单",
-  "Tools.CtxMenu.Done": "切换完成，右键菜单已切换为{0}",
-  "Tools.CtxMenu.DoneWin10": "Win10 经典菜单",
-  "Tools.CtxMenu.DoneWin11": "Win11 新版菜单",
-  "Tools.CtxMenu.ErrReg": "修改注册表失败：{0}",
-  "Tools.CtxMenu.ErrExplorer": "资源管理器重启失败，请手动打开任务管理器重启 explorer.exe。"
+  "Tools.Qr.ErrTooLong": "内容过长，超出二维码容量（约 2900 字节），请缩短内容或降低纠错级别"
 }

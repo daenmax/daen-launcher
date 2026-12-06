@@ -153,7 +153,14 @@ public sealed partial class NoteWindow : Window
     {
         ApplyBehaviorSettings();
 
-        if (!AppWindow.IsVisible)
+        // 先记住"显示前是否可见"：还原最小化会顺带把窗口显示出来，判断必须放在还原之前
+        var wasVisible = AppWindow.IsVisible;
+
+        // 窗口可能处于最小化状态（点了最小化按钮 / Win+D 显示桌面）：先还原成正常状态，
+        // 否则 Show/Activate 之后它仍然缩在任务栏里
+        WindowPositionHelper.RestoreIfMinimized(_presenter);
+
+        if (!wasVisible)
         {
             ComputeShowPosition();
             AppWindow.Show();
@@ -174,7 +181,8 @@ public sealed partial class NoteWindow : Window
     /// <summary>快捷键显示/隐藏切换（默认 Alt+3）</summary>
     public void ToggleViaHotkey()
     {
-        if (AppWindow.IsVisible)
+        // 最小化的窗口在系统眼里仍然算"可见"：这时按快捷键应该把它还原并置前，而不是把它藏起来
+        if (AppWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
             // 与关闭按钮 / Esc 一致：隐藏前先把编辑中的标题/正文并入内存并落盘（或推送云端），
             // 否则用快捷键隐藏时未点"保存"的修改会随窗口隐藏而丢失（需求修复）
@@ -733,6 +741,9 @@ public sealed partial class NoteWindow : Window
     {
         if (!_settings.NoteLockSize)
         {
+            // 最小化 / 最大化时 SizeChanged 报的不是用户平时用的尺寸（最小化时客户区是 0x0），不能记成记忆尺寸
+            if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
             _settings.NoteWindowWidth = args.Size.Width;
             _settings.NoteWindowHeight = args.Size.Height;
             _saveSizeTimer.Stop();
@@ -758,6 +769,11 @@ public sealed partial class NoteWindow : Window
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
         if (!args.DidPositionChange) return;
+
+        // 只有窗口处于"正常状态"（没最小化、没最大化）时的位置才是用户真实使用的。
+        // 最小化时系统报的是占位坐标 (-32000, -32000)，记下来"上次位置"就错了。
+        if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
         _settings.NoteLastWindowX = sender.Position.X;
         _settings.NoteLastWindowY = sender.Position.Y;
         _savePositionTimer.Stop();

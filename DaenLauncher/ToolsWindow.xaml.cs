@@ -143,7 +143,14 @@ public sealed partial class ToolsWindow : Window
     {
         ApplyBehaviorSettings();
 
-        if (!_appWindow.IsVisible)
+        // 先记住"显示前是否可见"：还原最小化会顺带把窗口显示出来，判断必须放在还原之前
+        var wasVisible = _appWindow.IsVisible;
+
+        // 窗口可能处于最小化状态（点了最小化按钮 / Win+D 显示桌面）：先还原成正常状态，
+        // 否则 Show/Activate 之后它仍然缩在任务栏里
+        WindowPositionHelper.RestoreIfMinimized(_presenter);
+
+        if (!wasVisible)
         {
             ComputeShowPosition();
             _appWindow.Show();
@@ -161,7 +168,8 @@ public sealed partial class ToolsWindow : Window
     /// <summary>快捷键显示/隐藏切换（默认 Alt+5）</summary>
     public void ToggleViaHotkey()
     {
-        if (_appWindow.IsVisible)
+        // 最小化的窗口在系统眼里仍然算"可见"：这时按快捷键应该把它还原并置前，而不是把它藏起来
+        if (_appWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
             _appWindow.Hide();
         }
@@ -205,15 +213,26 @@ public sealed partial class ToolsWindow : Window
     /// <summary>窗口位置/尺寸变化：记录到设置（防抖），供"上次位置"和尺寸记忆使用</summary>
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
-        if (!args.DidPositionChange) return;
+        if (!args.DidPositionChange && !args.DidSizeChange) return;
+
+        // 只有窗口处于"正常状态"（没最小化、没最大化）时的位置和尺寸才是用户真实使用的。
+        // 最小化时系统报的是占位值（坐标 -32000、尺寸约 160x28），记下来下次启动窗口就只剩一条小缝。
+        if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
         _settings.ToolsLastWindowX = sender.Position.X;
         _settings.ToolsLastWindowY = sender.Position.Y;
         // 尺寸记忆：物理像素 → 逻辑像素（AppWindow 没有 Width/Height，用 Size）
         var scale = GetDpiScale();
         if (scale > 0)
         {
-            _settings.ToolsWindowWidth = Math.Round(sender.Size.Width / scale);
-            _settings.ToolsWindowHeight = Math.Round(sender.Size.Height / scale);
+            var width = Math.Round(sender.Size.Width / scale);
+            var height = Math.Round(sender.Size.Height / scale);
+            // 双保险：尺寸小到不可用（占位尺寸 / 0）时不记录
+            if (WindowPositionHelper.IsUsableSize(width, height))
+            {
+                _settings.ToolsWindowWidth = width;
+                _settings.ToolsWindowHeight = height;
+            }
         }
         _savePositionTimer.Stop();
         _savePositionTimer.Start();

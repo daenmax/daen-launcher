@@ -228,7 +228,13 @@ public sealed partial class MainWindow : Window
         var settings = SettingsService.Instance.Settings;
         ApplyAlwaysOnTop(settings.AlwaysOnTop);
 
-        if (!_appWindow.IsVisible)
+        // 先记住"显示前是否可见"：还原最小化会顺带把窗口显示出来，判断必须放在还原之前
+        var wasVisible = _appWindow.IsVisible;
+
+        // 窗口可能被 Win+D（显示桌面）等操作最小化了：先还原成正常状态，否则它仍然缩在任务栏里
+        WindowPositionHelper.RestoreIfMinimized(_presenter);
+
+        if (!wasVisible)
         {
             ComputeShowPosition(settings);
             _appWindow.Show();
@@ -295,7 +301,8 @@ public sealed partial class MainWindow : Window
     /// <summary>显示/隐藏切换</summary>
     public void ToggleVisibility()
     {
-        if (_appWindow.IsVisible)
+        // 最小化的窗口在系统眼里仍然算"可见"：这时应该还原并显示，而不是把它藏起来
+        if (_appWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
             HideWindow();
         }
@@ -317,6 +324,11 @@ public sealed partial class MainWindow : Window
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
         if (!args.DidPositionChange) return;
+
+        // 只有窗口处于"正常状态"（没最小化、没最大化）时的位置才是用户真实使用的。
+        // 最小化时系统报的是占位坐标 (-32000, -32000)，记下来"上次位置"就错了。
+        if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
         var settings = SettingsService.Instance.Settings;
         settings.LastWindowX = sender.Position.X;
         settings.LastWindowY = sender.Position.Y;
@@ -359,6 +371,9 @@ public sealed partial class MainWindow : Window
         // 仅在未锁定尺寸时记录
         if (!settings.LockSize)
         {
+            // 最小化 / 最大化时 SizeChanged 报的不是用户平时用的尺寸（最小化时客户区是 0x0），不能记成记忆尺寸
+            if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
             settings.WindowWidth = args.Size.Width;
             settings.WindowHeight = args.Size.Height;
             ScheduleSaveSettings();
@@ -1780,15 +1795,19 @@ public sealed partial class MainWindow : Window
                value as string == ItemDragMarkerValue;
     }
 
-    /// <summary>启动项目（需求：项目启动后按设置隐藏/显示软件）；拖拽结束后的松手不触发</summary>
+    /// <summary>启动项目（需求：项目启动后按设置隐藏/显示软件）；拖拽结束后的松手不触发。
+    /// 需求：启动时按住 Ctrl 不松手，即使设置了"启动后隐藏"，启动器窗口也保持打开（方便连续启动多个项目）</summary>
     private void LaunchItem(LauncherItem item)
     {
         if (DateTime.Now < _suppressClickUntil) return;
 
+        // Ctrl 状态要在启动项目之前读取：启动可能耗时，等启动完再读，用户可能已经松开 Ctrl 了
+        var keepWindowOpen = IsControlDown();
+
         var success = LauncherRunner.Start(item);
         if (success)
         {
-            if (SettingsService.Instance.Settings.AfterLaunch == AfterLaunchBehavior.Hide)
+            if (SettingsService.Instance.Settings.AfterLaunch == AfterLaunchBehavior.Hide && !keepWindowOpen)
             {
                 HideWindow();
             }

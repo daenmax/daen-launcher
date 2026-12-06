@@ -234,20 +234,53 @@ public sealed class AppSettings
     /// </summary>
     public const int WindowPositionNotSet = -1;
 
+    // ===== 窗口尺寸：各窗口默认值 + 记忆尺寸的合法下限 =====
+
+    /// <summary>主窗口默认宽度 / 高度（逻辑像素）</summary>
+    public const double DefaultWindowWidth = 920;
+    public const double DefaultWindowHeight = 640;
+
+    /// <summary>设置窗口默认宽度 / 高度</summary>
+    public const double DefaultSettingsWindowWidth = 860;
+    public const double DefaultSettingsWindowHeight = 640;
+
+    /// <summary>随手记窗口默认宽度 / 高度</summary>
+    public const double DefaultNoteWindowWidth = 720;
+    public const double DefaultNoteWindowHeight = 560;
+
+    /// <summary>剪贴板窗口默认宽度 / 高度</summary>
+    public const double DefaultClipboardWindowWidth = 480;
+    public const double DefaultClipboardWindowHeight = 640;
+
+    /// <summary>常用工具窗口默认宽度 / 高度</summary>
+    public const double DefaultToolsWindowWidth = 1020;
+    public const double DefaultToolsWindowHeight = 680;
+
+    /// <summary>必应壁纸窗口默认宽度 / 高度</summary>
+    public const double DefaultWallpaperWindowWidth = 960;
+    public const double DefaultWallpaperWindowHeight = 640;
+
+    /// <summary>
+    /// 记忆的窗口尺寸合法下限（逻辑像素）。小于它的值一定不是用户真实用的尺寸
+    /// （窗口最小化时系统报的占位尺寸约 160x28、客户区 0x0），恢复时按默认尺寸处理。
+    /// </summary>
+    public const double MinRememberedWindowWidth = 200;
+    public const double MinRememberedWindowHeight = 120;
+
     /// <summary>主窗口宽度</summary>
-    public double WindowWidth { get; set; } = 920;
+    public double WindowWidth { get; set; } = DefaultWindowWidth;
 
     /// <summary>主窗口高度</summary>
-    public double WindowHeight { get; set; } = 640;
+    public double WindowHeight { get; set; } = DefaultWindowHeight;
 
     /// <summary>左侧分类栏宽度</summary>
     public double LeftPaneWidth { get; set; } = 200;
 
     /// <summary>设置窗口宽度</summary>
-    public double SettingsWindowWidth { get; set; } = 860;
+    public double SettingsWindowWidth { get; set; } = DefaultSettingsWindowWidth;
 
     /// <summary>设置窗口高度</summary>
-    public double SettingsWindowHeight { get; set; } = 640;
+    public double SettingsWindowHeight { get; set; } = DefaultSettingsWindowHeight;
 
     /// <summary>项目分类：图标在文字的左边还是右边</summary>
     public CategoryIconPosition CategoryIconPosition { get; set; } = CategoryIconPosition.Left;
@@ -328,10 +361,10 @@ public sealed class AppSettings
     public ShowPosition NoteShowPosition { get; set; } = ShowPosition.Center;
 
     /// <summary>随手记窗口宽度（逻辑像素）</summary>
-    public double NoteWindowWidth { get; set; } = 720;
+    public double NoteWindowWidth { get; set; } = DefaultNoteWindowWidth;
 
     /// <summary>随手记窗口高度（逻辑像素）</summary>
-    public double NoteWindowHeight { get; set; } = 560;
+    public double NoteWindowHeight { get; set; } = DefaultNoteWindowHeight;
 
     /// <summary>随手记左侧笔记列表宽度（逻辑像素，分隔条拖动后记忆）</summary>
     public double NoteLeftPaneWidth { get; set; } = 230;
@@ -384,10 +417,10 @@ public sealed class AppSettings
     public ShowPosition ClipboardShowPosition { get; set; } = ShowPosition.Center;
 
     /// <summary>剪贴板窗口宽度（逻辑像素）</summary>
-    public double ClipboardWindowWidth { get; set; } = 480;
+    public double ClipboardWindowWidth { get; set; } = DefaultClipboardWindowWidth;
 
     /// <summary>剪贴板窗口高度（逻辑像素）</summary>
-    public double ClipboardWindowHeight { get; set; } = 640;
+    public double ClipboardWindowHeight { get; set; } = DefaultClipboardWindowHeight;
 
     /// <summary>剪贴板窗口上次位置 X（物理像素，-1 = 还没记录过）</summary>
     public int ClipboardLastWindowX { get; set; } = -1;
@@ -419,10 +452,10 @@ public sealed class AppSettings
     public ShowPosition ToolsShowPosition { get; set; } = ShowPosition.Center;
 
     /// <summary>常用工具窗口宽度（逻辑像素）</summary>
-    public double ToolsWindowWidth { get; set; } = 1020;
+    public double ToolsWindowWidth { get; set; } = DefaultToolsWindowWidth;
 
     /// <summary>常用工具窗口高度（逻辑像素）</summary>
-    public double ToolsWindowHeight { get; set; } = 680;
+    public double ToolsWindowHeight { get; set; } = DefaultToolsWindowHeight;
 
     /// <summary>常用工具窗口上次位置 X（物理像素，-1 = 还没记录过）</summary>
     public int ToolsLastWindowX { get; set; } = -1;
@@ -475,10 +508,10 @@ public sealed class AppSettings
     public ShowPosition WallpaperShowPosition { get; set; } = ShowPosition.Center;
 
     /// <summary>壁纸窗口宽度（逻辑像素）</summary>
-    public double WallpaperWindowWidth { get; set; } = 960;
+    public double WallpaperWindowWidth { get; set; } = DefaultWallpaperWindowWidth;
 
     /// <summary>壁纸窗口高度（逻辑像素）</summary>
-    public double WallpaperWindowHeight { get; set; } = 640;
+    public double WallpaperWindowHeight { get; set; } = DefaultWallpaperWindowHeight;
 
     /// <summary>壁纸窗口上次位置 X（物理像素，-1 = 还没记录过）</summary>
     public int WallpaperLastWindowX { get; set; } = -1;

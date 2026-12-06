@@ -146,7 +146,14 @@ public sealed partial class TodoWindow : Window
     {
         ApplyBehaviorSettings();
 
-        if (!_appWindow.IsVisible)
+        // 先记住"显示前是否可见"：还原最小化会顺带把窗口显示出来，判断必须放在还原之前
+        var wasVisible = _appWindow.IsVisible;
+
+        // 窗口可能处于最小化状态（点了最小化按钮 / Win+D 显示桌面）：先还原成正常状态，
+        // 否则 Show/Activate 之后它仍然缩在任务栏里
+        WindowPositionHelper.RestoreIfMinimized(_presenter);
+
+        if (!wasVisible)
         {
             // 从隐藏到显示：按设置的显示位置定位（参考主窗口）
             ComputeShowPosition();
@@ -168,7 +175,8 @@ public sealed partial class TodoWindow : Window
     /// <summary>快捷键显示/隐藏切换（默认 Alt+2）</summary>
     public void ToggleViaHotkey()
     {
-        if (_appWindow.IsVisible)
+        // 最小化的窗口在系统眼里仍然算"可见"：这时按快捷键应该把它还原并置前，而不是把它藏起来
+        if (_appWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
             _appWindow.Hide();
         }
@@ -202,6 +210,11 @@ public sealed partial class TodoWindow : Window
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
         if (!args.DidPositionChange) return;
+
+        // 只有窗口处于"正常状态"（没最小化、没最大化）时的位置才是用户真实使用的。
+        // 最小化时系统报的是占位坐标 (-32000, -32000)，记下来"上次位置"就错了。
+        if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
         _settings.TodoLastWindowX = sender.Position.X;
         _settings.TodoLastWindowY = sender.Position.Y;
         _savePositionTimer.Stop();

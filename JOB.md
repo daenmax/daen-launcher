@@ -813,6 +813,7 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 - ✅ 第六十轮：`其他教程.md` 排版整理（加简介 + 目录、统一分步结构）+ 新增「自定义图标分组（group_ 开头文件夹）」教程。纯文档。
 - ✅ 第六十一轮：4 需求——常用工具输入/输出框固定高度、JSON 格式化保留中文（不转 \uXXXX）、主窗口/设置/随手记窗口尺寸恢复差 16px 修复（ApplyClientSize 统一补边框差+DPI）、**Ctrl+F 项目搜索弹窗**（图标列表 + 全拼/拼音首字母匹配，TinyPinyin.Net）。版本 1.6.5。
 - ✅ 第六十二轮：鼠标到处弹 "CTRL+F" 提示修复（KeyboardAccelerator → PreviewKeyDown）+ 附属功能按钮补名称提示 + **所有窗口 Esc 隐藏**（WindowKeyHelper 统一接入）。版本 1.6.6。
+- ✅ 第六十六轮：修复"快捷键打开后窗口只剩一条小缝"（最小化占位值被存成记忆尺寸）+ 字符串替换支持字面量 `\n` + 下线 Win11 菜单风格切换 + 按住 Ctrl 启动项目不隐藏启动器。版本 1.7.1（用户实测通过）。
 
 ## 最新变更（2026-10-09 第六十轮：`其他教程.md` 排版整理 + 新增「自定义图标分组」教程）
 
@@ -1001,3 +1002,44 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 ### 关键决策 / 踩坑（本轮）
 - **低级键盘钩子必须区分"按键按下"与"自动重复"**：不能只靠时间窗口判双击，否则任何长按都会变成连续双击。用 `按下集合 + KEYUP 移除` 是最轻量可靠的方案（无需 `GetAsyncKeyState`，也不受钩子回调延迟影响）。
 - 若未来新增其他双击类热键（如 Shift 两次），必须复用同一套 `_pressedKeys` 过滤逻辑，并同步处理对应 KEYUP。
+
+## 最新变更（2026-12-06 第六十六轮：窗口变小条 BUG + 字符串替换 BUG + 2 项调整，版本 1.7.1）
+
+### BUG1 快捷键打开后窗口只剩一条小缝（剪贴板 / 常用工具等）
+- **根因**：各窗口的 `AppWindow.Changed` 只要 `DidPositionChange` 就把 `sender.Position` / `sender.Size` 记成"上次位置 / 记忆尺寸"。窗口**最小化**时系统报的是占位值（坐标 -32000、尺寸约 160x28），被原样存盘；重启后按 160x28 建窗。用户截图宽 165px，与 160 吻合。主窗口/设置/随手记走 `SizeChanged` 记客户区尺寸，最小化时同样会记到无效值，属同类隐患。
+- **修复（`WindowPositionHelper` 新增一组方法，7 个窗口统一接入）**：
+  1. **只在"正常状态"记录**：`IsInNormalState(presenter)`（没最小化、没最大化）+ `IsUsableSize` 尺寸下限双保险，覆盖所有 `AppWindow.Changed` 和 `SizeChanged`；
+  2. **显示前还原**：`RestoreIfMinimized`；快捷键切换时窗口若是最小化的，改为还原置前而不是隐藏（最小化的窗口 `IsVisible` 仍为 true，旧逻辑会把它藏起来）；
+  3. **修复已污染的配置**：`App.OnLaunchedCore` 启动时调 `RepairRememberedState(settings)`——尺寸不合法 → 恢复默认尺寸，坐标是占位值 → 视为未记录；有修正就立即 `Save()`。
+- **配套**：`AppSettings` 新增各窗口默认尺寸常量（`DefaultClipboardWindowWidth` 等 12 个，原内联默认值改为引用常量）和 `MinRememberedWindowWidth/Height = 200/120`；`WindowPositionHelper.MinimizedWindowCoordinate = -32000`。
+- **注意**：`RestoreIfMinimized` 会顺带把窗口显示出来，所以"显示前是否可见"必须在调用它之前判断（各窗口已用 `wasVisible` 局部变量处理）。
+- **确认的触发路径是"最小化 → 存盘 → 重启后"**；同一会话内是否也会出现小窗没有验证过（按代码推演不会）。**按用户要求未做任何实测。**
+
+### BUG2 字符串替换"没有任何作用"
+- **根因（截图逐行扫描实锤）**：输入框里的 `测试\n\n是阿三` 是**字面量**反斜杠+n（在同一行），而旧代码把自定义查找框的 `\n\n` 转成**真实换行**（2 个 LF）再去匹配，输入里没有真实换行 → 匹配不到，输出原样。
+- **修复（`ReplaceTool` 重写匹配逻辑）**：改用正则，输入原文不归一化，直接在原文上匹配。
+  - 下拉框选"换行" = 只匹配真实换行（CR / LF / CRLF 都算一个，`RealNewlinePattern`）；
+  - 自定义框里写 `\n` = 换行记号，**真实换行和字面量 `\n` 都能匹配**（`NewlineTokenPattern`）——用户这个例子直接填 `\n\n` 即可；
+  - 自定义框里 `\t` = 制表符、`\\` = 反斜杠（`Unescape` 逐字符扫描，`\\n` 不会被二次转义）；
+  - 用 `MatchEvaluator` 放入替换内容（替换内容里的 `$` 等特殊字符原样输出）；5 秒超时。
+  - 界面上加了一行写法提示（语言键 `Tools.Replace.Hint`，zh/en）。
+- **设计取舍**：下拉框"换行"故意不匹配字面量 `\n`——否则把多行真实文本里的 Windows 路径（`D:\new` 之类）做"换行替换"时会被误改；需要匹配字面量时用自定义 `\n`。
+- 用户反馈"有很多问题"但只举了这一个例子，**其余问题待用户实测后补充**。
+
+### 调整1 Win11 菜单风格切换下线
+- 26H2 后该注册表方式已失效（用户决定下线）。已删除 `MiscTools.ContextMenuStyleTool` 类（130 行）、`ToolRegistry` 里的 `contextMenuStyle` 注册行、`Tools.CtxMenu*` 12 个语言键，以及随之无用的 `using System.Diagnostics;`。修改前的 `MiscTools.cs` / `ToolRegistry.cs` / 两个语言文件已备份到 `.trash\DaenLauncher\...`。语言文件现 **748 键两边对齐 0 缺失**。
+
+### 调整2 按住 Ctrl 启动项目时不隐藏启动器
+- `MainWindow.LaunchItem`：**启动项目之前**先读 Ctrl 状态（`IsControlDown()`，启动可能耗时，事后读用户可能已松手），`AfterLaunch == Hide && !keepWindowOpen` 才 `HideWindow()`。从搜索弹层（Ctrl+F）回车/点击启动走同一方法，同样生效。
+
+### 版本 / 验收（本轮）
+- **用户实测通过（2026-12-06）**：上述 BUG1、BUG2、调整1、调整2 全部确认没问题；随后按用户要求版本号 1.7.0 → **1.7.1**。
+- 新增 `updateLog/1.7.1_zh_cn.md`、`updateLog/1.7.1_en_us.md`（5 条：窗口变小条修复、最小化时快捷键还原、字符串替换、下线 Win11 菜单切换、Ctrl 启动不隐藏）。
+- 版本号只在 `DaenLauncher.csproj` 的 `<Version>` 一处（全项目 grep 确认，没有其他地方写死）。
+- Release 单文件 exe 已重新编译并复制 `build\DaenLauncher.exe`。
+
+### 踩过的坑（本轮）
+46. **heredoc 里的 `\\` 会被吃成 `\`**（第五十六轮记过 heredoc 写反斜杠的坑，本轮再次踩到）：用 `python - <<'EOF'` 给语言 JSON 写含 `\n` 的提示文字，结果 `\n` 变成了真实换行符写进文件。**含反斜杠的内容一律用 Edit/Write 工具写，或在脚本里用 `chr(92)` 拼接**；写完用 `json.load` 后检查 `"\\n" in value`（是否有真实换行）。
+47. **删语言 JSON 末尾的键后要去掉"新的最后一条键"的逗号**：最后一条键是结尾 `}` 之前的最后一个非空行，不是文件的最后一个非空行（那是 `}`）。本轮取错行导致 JSON 带尾逗号无效，靠 `json.load` 校验当场发现并修复——**语言文件每次改动后必须立即校验**（已有约定，再次印证）。
+48. **C# 属性不能用 `ref` 传参**（CS0206）：`FixSize(ref settings.WindowWidth, ...)` 编译不过，局部函数改成返回元组再整体赋值。
+49. **窗口最小化/最大化时的 `AppWindow.Position/Size`、`SizeChanged` 的尺寸都不是用户真实值**：最小化 = 坐标 -32000 + 尺寸约 160x28（或客户区 0x0）；最大化 = 铺满屏幕 + 坐标 (-8,-8)。凡"记忆窗口位置/尺寸"必须先判断窗口处于正常状态。

@@ -16,6 +16,9 @@ namespace DaenLauncher.Services;
 /// </summary>
 public static class WindowPositionHelper
 {
+    /// <summary>窗口最小化时系统使用的占位坐标：最小化的窗口会被系统挪到 (-32000, -32000)</summary>
+    public const int MinimizedWindowCoordinate = -32000;
+
     /// <summary>
     /// 按显示策略计算左上角坐标（物理像素）。
     /// </summary>
@@ -29,9 +32,7 @@ public static class WindowPositionHelper
         double logicalWidth, double logicalHeight, int lastX, int lastY)
     {
         // "上次位置"：先按记录的坐标找到那块显示器，再按它的工作区/缩放钳制与换算
-        if (showPosition == ShowPosition.LastPosition &&
-            lastX != AppSettings.WindowPositionNotSet &&
-            lastY != AppSettings.WindowPositionNotSet)
+        if (showPosition == ShowPosition.LastPosition && IsRecordedPosition(lastX, lastY))
         {
             return AtLastLocation(logicalWidth, logicalHeight, lastX, lastY);
         }
@@ -176,5 +177,134 @@ public static class WindowPositionHelper
         var width = (int)Math.Round(logicalWidth * scale) + frameDx;
         var height = (int)Math.Round(logicalHeight * scale) + frameDy;
         appWindow.Resize(new SizeInt32(Math.Max(1, width), Math.Max(1, height)));
+    }
+
+    // ===== 窗口状态：最小化 / 最大化 =====
+    //
+    // 背景（用户实测的 BUG）：窗口被最小化时，系统会把窗口挪到 (-32000, -32000)、
+    // 尺寸缩成大约 160x28 —— 这些是"最小化占位值"，不是用户真实使用的位置和尺寸。
+    // 旧代码只要窗口位置变了就照抄记录，占位值被当成"上次位置/记忆尺寸"存进设置，
+    // 下次启动窗口就按 160x28 创建，快捷键打开后只剩一条小缝。
+
+    /// <summary>窗口当前是否处于最小化状态</summary>
+    public static bool IsMinimized(OverlappedPresenter? presenter)
+    {
+        try
+        {
+            return presenter != null && presenter.State == OverlappedPresenterState.Minimized;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 如果窗口是最小化状态就还原成正常状态（显示窗口之前调用）。返回 true 表示执行了还原。
+    /// 注意：还原会顺带把窗口显示出来，所以"显示前是否可见"要在调用它之前先判断。
+    /// </summary>
+    public static bool RestoreIfMinimized(OverlappedPresenter? presenter)
+    {
+        if (!IsMinimized(presenter)) return false;
+        try
+        {
+            presenter!.Restore();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 窗口是否处于"正常状态"（既没最小化也没最大化）。
+    /// 只有正常状态下的位置/尺寸才是用户真实使用的，才允许记成"上次位置/记忆尺寸"。
+    /// </summary>
+    public static bool IsInNormalState(OverlappedPresenter? presenter)
+    {
+        try
+        {
+            // 拿不到 OverlappedPresenter 时不拦截（宁可多记也不漏记）
+            return presenter == null || presenter.State == OverlappedPresenterState.Restored;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>宽高是否达到"能正常使用"的下限（逻辑像素）。最小化占位尺寸（约 160x28）和 0x0 都会被拦下</summary>
+    public static bool IsUsableSize(double width, double height)
+    {
+        return width >= AppSettings.MinRememberedWindowWidth &&
+               height >= AppSettings.MinRememberedWindowHeight;
+    }
+
+    /// <summary>
+    /// 校验"记忆的窗口尺寸"（逻辑像素）：宽高都达到下限才算有效，否则退回该窗口的默认尺寸。
+    /// </summary>
+    public static (double Width, double Height) SanitizeRememberedSize(
+        double width, double height, double defaultWidth, double defaultHeight)
+    {
+        return IsUsableSize(width, height) ? (width, height) : (defaultWidth, defaultHeight);
+    }
+
+    /// <summary>该坐标是否是真实记录过的窗口位置（哨兵值 -1 和最小化占位坐标都算"没记录"）</summary>
+    public static bool IsRecordedPosition(int x, int y)
+    {
+        return x != AppSettings.WindowPositionNotSet && y != AppSettings.WindowPositionNotSet &&
+               x > MinimizedWindowCoordinate && y > MinimizedWindowCoordinate;
+    }
+
+    /// <summary>
+    /// 修复历史版本误存的窗口记忆数据（启动时调用一次）。
+    /// 旧版本在窗口最小化时也会记录位置/尺寸，把系统的最小化占位值存进了 settings.json。
+    /// 这里一次性复位：尺寸不合法 → 恢复默认尺寸；坐标是最小化占位坐标 → 视为没记录过。
+    /// 返回 true 表示有字段被修正过（调用方据此决定要不要立即写盘）。
+    /// </summary>
+    public static bool RepairRememberedState(AppSettings settings)
+    {
+        var repaired = false;
+
+        // 尺寸不合法就换成默认尺寸
+        (double Width, double Height) FixSize(double width, double height, double defaultWidth, double defaultHeight)
+        {
+            var size = SanitizeRememberedSize(width, height, defaultWidth, defaultHeight);
+            if (size.Width != width || size.Height != height) repaired = true;
+            return size;
+        }
+
+        // 坐标没真实记录过就复位成"未记录"
+        (int X, int Y) FixPosition(int x, int y)
+        {
+            if (IsRecordedPosition(x, y)) return (x, y);
+            repaired = true;
+            return (AppSettings.WindowPositionNotSet, AppSettings.WindowPositionNotSet);
+        }
+
+        // 各窗口的记忆尺寸
+        (settings.WindowWidth, settings.WindowHeight) = FixSize(settings.WindowWidth, settings.WindowHeight,
+            AppSettings.DefaultWindowWidth, AppSettings.DefaultWindowHeight);
+        (settings.SettingsWindowWidth, settings.SettingsWindowHeight) = FixSize(settings.SettingsWindowWidth, settings.SettingsWindowHeight,
+            AppSettings.DefaultSettingsWindowWidth, AppSettings.DefaultSettingsWindowHeight);
+        (settings.NoteWindowWidth, settings.NoteWindowHeight) = FixSize(settings.NoteWindowWidth, settings.NoteWindowHeight,
+            AppSettings.DefaultNoteWindowWidth, AppSettings.DefaultNoteWindowHeight);
+        (settings.ClipboardWindowWidth, settings.ClipboardWindowHeight) = FixSize(settings.ClipboardWindowWidth, settings.ClipboardWindowHeight,
+            AppSettings.DefaultClipboardWindowWidth, AppSettings.DefaultClipboardWindowHeight);
+        (settings.ToolsWindowWidth, settings.ToolsWindowHeight) = FixSize(settings.ToolsWindowWidth, settings.ToolsWindowHeight,
+            AppSettings.DefaultToolsWindowWidth, AppSettings.DefaultToolsWindowHeight);
+        (settings.WallpaperWindowWidth, settings.WallpaperWindowHeight) = FixSize(settings.WallpaperWindowWidth, settings.WallpaperWindowHeight,
+            AppSettings.DefaultWallpaperWindowWidth, AppSettings.DefaultWallpaperWindowHeight);
+
+        // 各窗口的上次位置
+        (settings.LastWindowX, settings.LastWindowY) = FixPosition(settings.LastWindowX, settings.LastWindowY);
+        (settings.TodoLastWindowX, settings.TodoLastWindowY) = FixPosition(settings.TodoLastWindowX, settings.TodoLastWindowY);
+        (settings.NoteLastWindowX, settings.NoteLastWindowY) = FixPosition(settings.NoteLastWindowX, settings.NoteLastWindowY);
+        (settings.ClipboardLastWindowX, settings.ClipboardLastWindowY) = FixPosition(settings.ClipboardLastWindowX, settings.ClipboardLastWindowY);
+        (settings.ToolsLastWindowX, settings.ToolsLastWindowY) = FixPosition(settings.ToolsLastWindowX, settings.ToolsLastWindowY);
+        (settings.WallpaperLastWindowX, settings.WallpaperLastWindowY) = FixPosition(settings.WallpaperLastWindowX, settings.WallpaperLastWindowY);
+
+        return repaired;
     }
 }

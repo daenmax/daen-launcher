@@ -516,6 +516,7 @@
   "Tools.Replace.Delete": "Delete",
   "Tools.Replace.Custom": "Custom",
   "Tools.Replace.ErrEmpty": "Find text cannot be empty",
+  "Tools.Replace.Hint": "Tips: in the custom boxes, \\n means newline, \\t means tab and \\\\ means a backslash. When the find text contains \\n, it matches both real line breaks and literal \\n in the input (e.g. to turn a literal \\n\\n in your text into a real line break, enter \\n\\n as the find text and choose \"Newline\" as the replacement).",
   "Tools.Case.Upper": "UPPERCASE",
   "Tools.Case.Lower": "lowercase",
   "Tools.Reverse.All": "Reverse whole text",
@@ -746,17 +747,5 @@
   "About.Update.DirNotWritable": "The app folder is not writable, so it cannot update automatically. Please download the new version manually",
   "About.Update.BackgroundDownloading": "Downloading update {0} in the background… {1}%",
   "About.Update.BackgroundDownloadingUnknown": "Downloading update {0} in the background…",
-  "Tools.Qr.ErrTooLong": "Content is too long for a QR code (~2900 bytes). Shorten it or lower the error correction level",
-  "Tools.CtxMenu": "Win11 menu style switch",
-  "Tools.CtxMenu.Desc": "Switch between the new Win11 context menu and the classic Win10 context menu by editing the registry key HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}. Explorer must restart for the change to take effect (the desktop will briefly disappear and come back, which is normal)",
-  "Tools.CtxMenu.CurrentWin11": "Current: Win11 new menu",
-  "Tools.CtxMenu.CurrentWin10": "Current: Win10 classic menu",
-  "Tools.CtxMenu.RestartExplorer": "Restart explorer immediately after switching",
-  "Tools.CtxMenu.ToWin10": "Switch to Win10 classic menu",
-  "Tools.CtxMenu.ToWin11": "Restore Win11 new menu",
-  "Tools.CtxMenu.Done": "Done. Context menu switched to {0}",
-  "Tools.CtxMenu.DoneWin10": "Win10 classic menu",
-  "Tools.CtxMenu.DoneWin11": "Win11 new menu",
-  "Tools.CtxMenu.ErrReg": "Failed to modify the registry: {0}",
-  "Tools.CtxMenu.ErrExplorer": "Failed to restart explorer. Please restart explorer.exe manually from Task Manager."
+  "Tools.Qr.ErrTooLong": "Content is too long for a QR code (~2900 bytes). Shorten it or lower the error correction level"
 }

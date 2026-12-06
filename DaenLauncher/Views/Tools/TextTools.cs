@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using DaenLauncher.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -244,12 +245,32 @@ internal sealed class LineDedupTool : IToolPage
 /// <summary>
 /// 字符串替换：查找内容下拉框（换行/空格/自定义 + 自定义输入框），
 /// 替换为下拉框（换行/空格/删除/自定义 + 自定义输入框）。
+///
+/// 换行（\n）的规则：
+/// - 下拉框选"换行" = 只匹配输入里的真实换行（按回车产生的那种）；
+/// - 自定义框里写 \n = 一个"换行记号"，输入里的真实换行和字面量 \n（反斜杠 + n）都能匹配上，
+///   所以"把文本里的 \n\n 换成真正的换行"这类需求，查找内容直接填 \n\n 就行；
+/// - 自定义框里 \t = 制表符，\\ = 一个反斜杠。
 /// </summary>
 internal sealed class ReplaceTool : IToolPage
 {
-    private static readonly string[] FindKeys = ["Tools.Replace.Newline", "Tools.Replace.Space", "Tools.Replace.Custom"];
-    private static readonly string[] ReplaceKeys =
-        ["Tools.Replace.Newline", "Tools.Replace.Space", "Tools.Replace.Delete", "Tools.Replace.Custom"];
+    /// <summary>模式下拉框各选项的语言键</summary>
+    private const string NewlineKey = "Tools.Replace.Newline";
+    private const string SpaceKey = "Tools.Replace.Space";
+    private const string DeleteKey = "Tools.Replace.Delete";
+    private const string CustomKey = "Tools.Replace.Custom";
+
+    private static readonly string[] FindKeys = [NewlineKey, SpaceKey, CustomKey];
+    private static readonly string[] ReplaceKeys = [NewlineKey, SpaceKey, DeleteKey, CustomKey];
+
+    /// <summary>真实换行的匹配式：CRLF / CR / LF 三种写法都算一个换行（\r\n 必须排在最前面）</summary>
+    private const string RealNewlinePattern = @"(?:\r\n|\r|\n)";
+
+    /// <summary>换行记号的匹配式：真实换行，或者字面量的 \n（反斜杠 + n）</summary>
+    private const string NewlineTokenPattern = @"(?:\r\n|\r|\n|\\n)";
+
+    /// <summary>正则匹配的超时时间（防止超长输入卡住界面）</summary>
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(5);
 
     private TextBox _input = null!;
     private ComboBox _findMode = null!;
@@ -285,6 +306,16 @@ internal sealed class ReplaceTool : IToolPage
         replaceRow.Children.Add(_replaceCustom);
         root.Children.Add(ToolKit.OptionRow("Tools.Replace.With", replaceRow));
 
+        // 写法提示：\n 的规则容易让人误解（\n 是字面量还是真实换行），直接写在界面上
+        root.Children.Add(new TextBlock
+        {
+            Text = LocalizationService.Tr("Tools.Replace.Hint"),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Opacity = 0.6,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+
         var run = ToolKit.PrimaryButton("Tools.Btn.Replace", (_, _) => Run());
         root.Children.Add(ToolKit.ButtonRow(run));
 
@@ -295,33 +326,89 @@ internal sealed class ReplaceTool : IToolPage
         return root;
     }
 
-    private static bool IsCustom(ComboBox combo) => ToolKit.SelectedKey(combo) == "Tools.Replace.Custom";
+    private static bool IsCustom(ComboBox combo) => ToolKit.SelectedKey(combo) == CustomKey;
 
-    /// <summary>按模式下拉框解析出实际要查找/替换的字符串（"删除" = 替换为空）</summary>
+    /// <summary>解析自定义框里的转义：\n = 换行、\t = 制表符、\\ = 反斜杠（逐字符扫描，\\n 不会被二次转义）</summary>
+    private static string Unescape(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '\\' && i + 1 < text.Length)
+            {
+                switch (text[i + 1])
+                {
+                    case 'n':
+                        builder.Append('\n');
+                        i++;
+                        continue;
+                    case 't':
+                        builder.Append('\t');
+                        i++;
+                        continue;
+                    case '\\':
+                        builder.Append('\\');
+                        i++;
+                        continue;
+                }
+            }
+            builder.Append(c);
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>按模式下拉框解析出实际要查找/替换的字符串（"删除"在调用处单独处理 = 替换为空）</summary>
     private static string Resolve(ComboBox combo, TextBox custom)
     {
-        var text = ToolKit.SelectedKey(combo) switch
+        return ToolKit.SelectedKey(combo) switch
         {
-            "Tools.Replace.Newline" => "\n",
-            "Tools.Replace.Space" => " ",
-            _ => custom.Text
+            NewlineKey => "\n",
+            SpaceKey => " ",
+            _ => Unescape(custom.Text)
         };
-        // 输入框里写 \n 时按真实换行处理（写换行符不方便）
-        return text.Replace("\\n", "\n");
+    }
+
+    /// <summary>
+    /// 把"要查找的内容"变成正则表达式。内容本身一律按字面量匹配（不支持正则语法），
+    /// 只有换行是特殊的：allowLiteralBackslashN 为 true 时，换行同时匹配真实换行和字面量 \n。
+    /// </summary>
+    private static string BuildFindPattern(string find, bool allowLiteralBackslashN)
+    {
+        var newlinePattern = allowLiteralBackslashN ? NewlineTokenPattern : RealNewlinePattern;
+        var builder = new StringBuilder();
+        foreach (var c in find)
+        {
+            builder.Append(c == '\n' ? newlinePattern : Regex.Escape(c.ToString()));
+        }
+        return builder.ToString();
     }
 
     private void Run()
     {
+        var findIsCustom = IsCustom(_findMode);
         var find = Resolve(_findMode, _findCustom);
         if (find.Length == 0)
         {
             ToolKit.SetOutput(_output, LocalizationService.Tr("Tools.Replace.ErrEmpty"), isError: true);
             return;
         }
-        // 输入先把换行归一化成 LF 再替换（TextBox 里是 CR，CRLF 会让"查找:换行"只匹配到一半）
-        var text = string.Join("\n", ToolKit.SplitLines(_input.Text));
-        var replaceWith = ToolKit.SelectedKey(_replaceMode) == "Tools.Replace.Delete" ? "" : Resolve(_replaceMode, _replaceCustom);
-        ToolKit.SetOutput(_output, text.Replace(find, replaceWith));
+        var replaceWith = ToolKit.SelectedKey(_replaceMode) == DeleteKey ? "" : Resolve(_replaceMode, _replaceCustom);
+
+        // 直接在输入原文上替换，不做换行归一化：真实换行是 CR、LF 还是 CRLF 由匹配式自己兼容，
+        // 原文里的其他内容（包括字面量 \n）不会被误改。
+        // 用 MatchEvaluator 放入替换内容，替换内容里的 $ 等特殊字符才会原样输出。
+        try
+        {
+            var pattern = BuildFindPattern(find, allowLiteralBackslashN: findIsCustom);
+            var result = Regex.Replace(_input.Text, pattern, _ => replaceWith,
+                RegexOptions.None, MatchTimeout);
+            ToolKit.SetOutput(_output, result);
+        }
+        catch (Exception ex) when (ex is RegexMatchTimeoutException or ArgumentException)
+        {
+            ToolKit.SetOutput(_output, ex.Message, isError: true);
+        }
     }
 }
 

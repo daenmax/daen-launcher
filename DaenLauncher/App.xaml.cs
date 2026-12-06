@@ -123,6 +123,13 @@ public partial class App : Application
         // ===== 初始化服务 =====
         DataPathService.Initialize();
         var settings = SettingsService.Instance.Settings;
+
+        // 修复旧版本误存的窗口记忆数据（窗口最小化时把占位值 160x28 / -32000 记成了记忆尺寸和上次位置，
+        // 表现为"快捷键打开后窗口只剩一条小缝"）；有字段被修正就立即写盘
+        if (WindowPositionHelper.RepairRememberedState(settings))
+        {
+            SettingsService.Instance.Save();
+        }
         LocalizationService.Instance.Initialize(settings);
 
         // ===== 托盘 =====

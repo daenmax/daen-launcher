@@ -96,6 +96,9 @@ public sealed partial class SettingsWindow : Window
 
         SizeChanged += (_, args) =>
         {
+            // 最小化 / 最大化时 SizeChanged 报的不是用户平时用的尺寸（最小化时客户区是 0x0），不能记成记忆尺寸
+            if (!WindowPositionHelper.IsInNormalState(_presenter)) return;
+
             settings.SettingsWindowWidth = args.Size.Width;
             settings.SettingsWindowHeight = args.Size.Height;
             SettingsService.Instance.Save();
@@ -111,6 +114,9 @@ public sealed partial class SettingsWindow : Window
     /// <summary>显示并置前（主窗口隐藏不影响设置窗口的显隐状态）</summary>
     public void ActivateAndBringToFront()
     {
+        // 窗口可能被最小化了（设置窗口有最小化按钮）：先还原，否则它仍然缩在任务栏里
+        WindowPositionHelper.RestoreIfMinimized(_presenter);
+
         _appWindow.Show(true);
         Activate();
         // 置顶到最上层：确保盖住同为置顶的启动器窗口（需求）
