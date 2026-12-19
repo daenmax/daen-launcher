@@ -51,6 +51,9 @@ public static class Win32Helper
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
         int x, int y, int cx, int cy, uint uFlags);
 
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
     // SetWindowPos 常量（"置顶到最上层"用）
     /// <summary>不改变窗口大小</summary>
     public const int SWP_NOSIZE = 0x0001;
@@ -64,6 +67,9 @@ public static class Win32Helper
     /// <summary>HWND_TOPMOST 句柄值（-1）</summary>
     public static readonly IntPtr HWND_TOPMOST = new(-1);
 
+    /// <summary>HWND_NOTOPMOST 句柄值（-2）：取消置顶，回到普通窗口层</summary>
+    public static readonly IntPtr HWND_NOTOPMOST = new(-2);
+
     /// <summary>
     /// 把窗口放到"置顶层"的最上面（比同为置顶的启动器窗口更上层）。
     /// 设置窗口用：保证它始终盖在启动器上面（需求）。
@@ -71,6 +77,26 @@ public static class Win32Helper
     public static void BringToTopMost(IntPtr hWnd)
     {
         SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /// <summary>
+    /// 呼出窗口时把窗口带到最上层并激活（主窗口"呼出时永远在最上层"需求）。
+    /// 即使窗口没有设置"永远置顶"，呼出的这一刻也要盖在所有其他窗口之上：
+    /// 先临时设为置顶（HWND_TOPMOST）并激活，再按 keepTopMost 决定是否降回普通层。
+    /// - keepTopMost = true：留在置顶层最上面（相当于"永远置顶"）；
+    /// - keepTopMost = false：降回普通层——此刻仍在所有普通窗口最上面（且是当前激活窗口），
+    ///   但之后用户点击其他窗口时允许被其他窗口遮挡（"永远置顶"设置的本意）。
+    /// </summary>
+    public static void BringToFrontOnShow(IntPtr hWnd, bool keepTopMost)
+    {
+        // 临时置顶：保证盖住当前前台窗口（含其他普通窗口）。不带 SWP_NOACTIVATE 会同时激活窗口
+        SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(hWnd);
+        if (!keepTopMost)
+        {
+            // 取消置顶：HWND_NOTOPMOST 会把窗口放到所有非置顶窗口的最上面，焦点不丢
+            SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
     }
 
     [DllImport("comctl32.dll", SetLastError = true)]

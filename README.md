@@ -1,5 +1,7 @@
 # Daen Launcher
 
+简体中文 | [English](README_EN.md)
+
 Daen 的 Windows 快捷启动工具 —— 一个轻量、快速、可高度自定义的 Windows 桌面启动器，基于 WinUI 3 构建，原生 Fluent 设计，支持深浅色主题和云同步。
 
 ## 功能特性

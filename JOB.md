@@ -814,6 +814,7 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 - ✅ 第六十一轮：4 需求——常用工具输入/输出框固定高度、JSON 格式化保留中文（不转 \uXXXX）、主窗口/设置/随手记窗口尺寸恢复差 16px 修复（ApplyClientSize 统一补边框差+DPI）、**Ctrl+F 项目搜索弹窗**（图标列表 + 全拼/拼音首字母匹配，TinyPinyin.Net）。版本 1.6.5。
 - ✅ 第六十二轮：鼠标到处弹 "CTRL+F" 提示修复（KeyboardAccelerator → PreviewKeyDown）+ 附属功能按钮补名称提示 + **所有窗口 Esc 隐藏**（WindowKeyHelper 统一接入）。版本 1.6.6。
 - ✅ 第六十六轮：修复"快捷键打开后窗口只剩一条小缝"（最小化占位值被存成记忆尺寸）+ 字符串替换支持字面量 `\n` + 下线 Win11 菜单风格切换 + 按住 Ctrl 启动项目不隐藏启动器。版本 1.7.1（用户实测通过）。
+- ✅ 第六十七轮：修复启动器取消"永远置顶"后呼出不在最上层（呼出瞬间强制置顶再按设置降回普通层）+ 新增英文 README（README_EN.md）。版本 1.7.2。
 
 ## 最新变更（2026-10-09 第六十轮：`其他教程.md` 排版整理 + 新增「自定义图标分组」教程）
 
@@ -1043,3 +1044,18 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 47. **删语言 JSON 末尾的键后要去掉"新的最后一条键"的逗号**：最后一条键是结尾 `}` 之前的最后一个非空行，不是文件的最后一个非空行（那是 `}`）。本轮取错行导致 JSON 带尾逗号无效，靠 `json.load` 校验当场发现并修复——**语言文件每次改动后必须立即校验**（已有约定，再次印证）。
 48. **C# 属性不能用 `ref` 传参**（CS0206）：`FixSize(ref settings.WindowWidth, ...)` 编译不过，局部函数改成返回元组再整体赋值。
 49. **窗口最小化/最大化时的 `AppWindow.Position/Size`、`SizeChanged` 的尺寸都不是用户真实值**：最小化 = 坐标 -32000 + 尺寸约 160x28（或客户区 0x0）；最大化 = 铺满屏幕 + 坐标 (-8,-8)。凡"记忆窗口位置/尺寸"必须先判断窗口处于正常状态。
+
+## 最新变更（2026-12-19 第六十七轮：呼出时始终在最上层 + 英文 README，版本 1.7.2）
+
+### BUG 取消"永远置顶"后快捷键呼出不在最上层
+- **现象**：设置里取消勾选"永远置顶"后，焦点在其他窗口时用快捷键呼出启动器，启动器面板被前台窗口遮挡。
+- **根因**：`MainWindow.ShowAtConfiguredPosition` 只按设置应用 `_presenter.IsAlwaysOnTop`，未勾选时窗口以普通层显示/激活，系统前台锁或 z-order 会让它留在当前前台窗口后面。
+- **修复**（`Win32Helper.BringToFrontOnShow(hWnd, keepTopMost)` + `MainWindow.ShowAtConfiguredPosition` 在 Show 后调用）：
+  1. 呼出时先 `SetWindowPos(HWND_TOPMOST)` 临时置顶并 `SetForegroundWindow` 激活（保证这一刻盖住所有普通窗口）；
+  2. 若设置未勾选"永远置顶"（keepTopMost=false），再 `SetWindowPos(HWND_NOTOPMOST)` 降回普通层——仍位于所有非置顶窗口最上面且保持焦点，之后点击其他窗口时允许被遮挡；
+  3. 勾选"永远置顶"时停留在置顶层最上面（同类置顶窗口之间也置顶）。
+- **语义**：设置项"永远置顶"改为只控制"呼出后点击其他窗口时是否允许被遮挡"，呼出瞬间永远在最上层。
+
+### 文档
+- 新增 `README_EN.md`（README.md 完整英文版），中英文 README 顶部互加语言切换链接。
+- 版本号 `DaenLauncher.csproj` 1.7.1 → **1.7.2**；新增 `updateLog/1.7.2_zh_cn.md`、`updateLog/1.7.2_en_us.md`。

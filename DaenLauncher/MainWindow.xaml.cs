@@ -246,6 +246,10 @@ public sealed partial class MainWindow : Window
             _appWindow.Show(true);
         }
 
+        // 呼出时必须盖在所有其他窗口之上（即使未勾选"永远置顶"）：
+        // 未勾选"永远置顶"时只是呼出这一刻临时置顶，之后点击其他窗口仍会被遮挡
+        Win32Helper.BringToFrontOnShow(_hWnd, settings.AlwaysOnTop);
+
         ApplyWindowIcon();
     }
 
