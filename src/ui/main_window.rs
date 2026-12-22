@@ -1,0 +1,2899 @@
+//! 主窗口：分类 / 子分类 / 项目列表 / 搜索 / 右键菜单 / 拖拽 / 对话框。
+
+use std::{sync::Arc, time::Instant};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::*;
+use windows::Win32::Foundation::HWND;
+
+use crate::{
+    app::spawn_geometry_watcher,
+    i18n::t,
+    launcher_paths::*,
+    models::*,
+    platform,
+    services::{
+        icon_service::{get_group_folders, get_system_icons, save_uploaded_icon},
+        launcher as launcher_service,
+    },
+    state::{AuxWindow, Host, HostEvent, SettingsPage},
+    ui,
+};
+
+#[derive(Clone)]
+struct ItemDrag {
+    from_sub_id: String,
+    item_id: String,
+}
+
+#[derive(Clone)]
+struct CategoryDrag {
+    cat_id: String,
+}
+
+struct GhostView;
+impl Render for GhostView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(ui::hsla_u32(0x3b82f6cc))
+            .text_color(ui::hsla_u32(0xffffffff))
+            .text_size(px(12.))
+            .child("⋯")
+    }
+}
+
+#[derive(Clone)]
+struct MenuState {
+    pos: Point<Pixels>,
+    kind: MenuKind,
+}
+
+#[derive(Clone)]
+enum MenuKind {
+    Category(usize),
+    CategoryBlank,
+    Item {
+        cat_id: String,
+        sub_id: String,
+        item_id: String,
+    },
+    BlankPanel {
+        sub_id: String,
+    },
+    MoreFeatures,
+}
+
+enum PendingAction {
+    OpenCategoryNew,
+    OpenCategoryEdit(Option<String>),
+    OpenSubNew(String),
+    OpenSubEdit(String, String),
+    OpenItemEdit { cat_id: String, sub_id: String, item_id: String },
+    Launch(LauncherItem, bool),
+    AddFromMenu { sub_id: String, kind: String },
+    RefreshSub(String),
+}
+
+enum MainDialog {
+    CategoryEdit {
+        category_id: Option<String>,
+        name: Entity<InputState>,
+        icon: String,
+        emoji_input: Entity<InputState>,
+    },
+    SubEdit {
+        cat_id: String,
+        sub_id: Option<String>,
+        name: Entity<InputState>,
+        icon: String,
+        emoji_input: Entity<InputState>,
+    },
+    ManageSubs {
+        cat_id: String,
+    },
+    ItemEdit {
+        cat_id: String,
+        sub_id: String,
+        item_id: String,
+        item_type: LauncherItemType,
+        name: Entity<InputState>,
+        path: Entity<InputState>,
+        remark: Entity<InputState>,
+        arguments: Entity<InputState>,
+        run_as_admin: bool,
+    },
+    AddText {
+        sub_id: String,
+        item_type: LauncherItemType,
+        path: Entity<InputState>,
+        name: Entity<InputState>,
+        remark: Entity<InputState>,
+    },
+    UwpPicker {
+        sub_id: String,
+        search: Entity<InputState>,
+        apps: Vec<crate::services::icon_service::InstalledApp>,
+        selected: Option<String>,
+        loading: bool,
+    },
+    Confirm {
+        title: String,
+        message: String,
+        action: ConfirmAction,
+    },
+    Message {
+        title: String,
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+enum ConfirmAction {
+    DeleteCategory(String),
+    DeleteItem {
+        cat_id: String,
+        sub_id: String,
+        item_id: String,
+    },
+}
+
+pub struct MainWindow {
+    host: Host,
+    hwnd: HWND,
+    selected_category: usize,
+    current_sub: Option<String>,
+    left_pane_width: f64,
+    search_input: Entity<InputState>,
+    search_open: bool,
+    search_selected: usize,
+    menu: Option<MenuState>,
+    dialog: Option<MainDialog>,
+    dialog_error: Option<String>,
+    pending_action: Option<PendingAction>,
+    splitter_dragging: bool,
+    suppress_click_until: Option<Instant>,
+    emoji_input: Entity<InputState>,
+    focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+const EMOJI_LIST: [&str; 60] = [
+    "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🙂", "😉", "😊", "😍", "🥰", "😘", "😜", "🤔",
+    "🤗", "😎", "🥳", "😴", "😢", "😡", "👍", "👎", "👌", "✌️", "🤝", "👏", "🙏", "💪", "🧠",
+    "❤️", "🧡", "💛", "💚", "💙", "💜", "⭐", "🔥", "✨", "🎉", "🎮", "🎵", "📁", "📄", "📌",
+    "📝", "🔧", "⚙️", "💻", "🖥️", "🌐", "🔗", "📷", "🎨", "🕒", "☁️", "🚀", "💡", "🔒", "📊",
+];
+
+impl MainWindow {
+    pub fn new(host: Host, hwnd: HWND, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        ui::install_hide_on_close(window, cx);
+        window.set_window_title(&crate::state::display_title());
+        let search_input = ui::new_input(window, cx, &t("Main.Search.Placeholder"), "");
+        let emoji_input = ui::new_input(window, cx, &t("IconPicker.EmojiInput"), "");
+        let focus_handle = cx.focus_handle();
+        let subs = vec![
+            cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_selected = 0;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&emoji_input, |_this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        let settings = host.settings_snapshot();
+        let mut this = Self {
+            host,
+            hwnd,
+            selected_category: 0,
+            current_sub: None,
+            left_pane_width: settings.left_pane_width.max(120.0),
+            search_input,
+            search_open: false,
+            search_selected: 0,
+            menu: None,
+            dialog: None,
+            dialog_error: None,
+            pending_action: None,
+            splitter_dragging: false,
+            suppress_click_until: None,
+            emoji_input,
+            focus_handle,
+            _subs: subs,
+        };
+        this.ensure_selection();
+        ui::apply_theme_and_backdrop(window, cx);
+        let host = this.host.clone();
+        let rx = host.subscribe();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_host_event(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        spawn_geometry_watcher(crate::app::WindowKind::Main, hwnd, window, cx);
+        let start_show = settings.start_behavior == StartBehavior::Show;
+        let host2 = this.host.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            smol::Timer::after(std::time::Duration::from_millis(80)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            });
+            if start_show {
+                let s = host2.settings_snapshot();
+                platform::position_window(
+                    hwnd,
+                    s.show_position,
+                    s.window_width,
+                    s.window_height,
+                    s.last_window_x,
+                    s.last_window_y,
+                );
+                platform::set_always_on_top(hwnd, s.always_on_top);
+                platform::show_window(hwnd, s.always_on_top);
+            }
+        })
+        .detach();
+        this
+    }
+
+    fn ensure_selection(&mut self) {
+        let data = self.host.launcher_snapshot();
+        if self.selected_category >= data.categories.len() {
+            self.selected_category = 0;
+        }
+        let valid_sub = self.current_sub.as_ref().and_then(|id| {
+            data.categories
+                .get(self.selected_category)?
+                .sub_categories
+                .iter()
+                .any(|s| &s.id == id)
+                .then(|| id.clone())
+        });
+        self.current_sub = valid_sub.or_else(|| {
+            data.categories
+                .get(self.selected_category)?
+                .sub_categories
+                .first()
+                .map(|s| s.id.clone())
+        });
+    }
+
+    fn on_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match &event {
+            HostEvent::LauncherChanged | HostEvent::LauncherCategoriesChanged => {
+                self.ensure_selection();
+                self.host.prefetch_icons();
+            }
+            HostEvent::SettingsChanged | HostEvent::LanguageChanged => {
+                ui::apply_theme_and_backdrop(window, cx);
+                self.left_pane_width = self.host.settings_snapshot().left_pane_width.max(120.0);
+            }
+            HostEvent::UwpAppsLoaded(apps) => {
+                if let Some(MainDialog::UwpPicker {
+                    apps: list,
+                    loading,
+                    ..
+                }) = &mut self.dialog
+                {
+                    *list = apps.clone();
+                    *loading = false;
+                }
+            }
+            _ => {}
+        }
+        crate::app::route_host_event(event, cx);
+        cx.notify();
+    }
+
+    fn title(&self) -> String {
+        crate::state::display_title()
+    }
+
+    fn make_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        placeholder: &str,
+        value: &str,
+    ) -> Entity<InputState> {
+        let entity = ui::new_input(window, cx, placeholder, value);
+        let sub = cx.subscribe(&entity, |_this, _, _: &InputEvent, cx| {
+            cx.notify();
+        });
+        self._subs.push(sub);
+        entity
+    }
+
+    fn hide_window(&mut self) {
+        self.menu = None;
+        self.search_open = false;
+        self.dialog = None;
+        platform::hide_window(self.hwnd);
+    }
+
+    fn launch_item(
+        &mut self,
+        item: &LauncherItem,
+        as_admin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ok = launcher_service::launch_item(item, as_admin).is_ok();
+        if ok && !as_admin {
+            let settings = self.host.settings_snapshot();
+            let keep_open = window.modifiers().control;
+            if settings.after_launch == AfterLaunchBehavior::Hide && !keep_open {
+                self.hide_window();
+            }
+        } else if !ok && !as_admin {
+            self.dialog = Some(MainDialog::Message {
+                title: t("Dialog.Error"),
+                message: crate::i18n::tf("Main.LaunchFailed", &[&item.name]),
+            });
+        }
+        cx.notify();
+    }
+
+    fn save_data(&self, data: LauncherData) {
+        self.host.set_launcher_data(data);
+    }
+
+    fn current_category_id(&self) -> String {
+        let data = self.host.launcher_snapshot();
+        data.categories
+            .get(self.selected_category)
+            .map(|c| c.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn add_items_to_sub(&self, sub_id: &str, items: Vec<LauncherItem>) {
+        let mut data = self.host.launcher_snapshot();
+        for cat in &mut data.categories {
+            for sub in &mut cat.sub_categories {
+                if sub.id == sub_id {
+                    sub.items.extend(items);
+                    self.save_data(data);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn open_category_dialog(
+        &mut self,
+        category_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        let data = self.host.launcher_snapshot();
+        let (name_val, icon_val) = category_id
+            .as_ref()
+            .and_then(|id| {
+                data.categories
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .map(|c| (c.name.clone(), c.icon.clone()))
+            })
+            .unwrap_or_default();
+        let name = self.make_input(window, cx, &t("Dialog.CategoryName"), &name_val);
+        let emoji_input = self.make_input(window, cx, &t("IconPicker.EmojiInput"), "");
+        self.dialog_error = None;
+        self.dialog = Some(MainDialog::CategoryEdit {
+            category_id,
+            name,
+            icon: icon_val,
+            emoji_input,
+        });
+        cx.notify();
+    }
+
+    fn open_sub_dialog(
+        &mut self,
+        cat_id: String,
+        sub_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        let data = self.host.launcher_snapshot();
+        let (name_val, icon_val) = sub_id
+            .as_ref()
+            .and_then(|id| {
+                data.categories
+                    .iter()
+                    .find(|c| c.id == cat_id)?
+                    .sub_categories
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| (s.name.clone(), s.icon.clone()))
+            })
+            .unwrap_or_default();
+        let name = self.make_input(window, cx, &t("Dialog.SubCategoryName"), &name_val);
+        let emoji_input = self.make_input(window, cx, &t("IconPicker.EmojiInput"), "");
+        self.dialog_error = None;
+        self.dialog = Some(MainDialog::SubEdit {
+            cat_id,
+            sub_id,
+            name,
+            icon: icon_val,
+            emoji_input,
+        });
+        cx.notify();
+    }
+
+    fn open_item_edit_dialog(
+        &mut self,
+        cat_id: String,
+        sub_id: String,
+        item_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        let data = self.host.launcher_snapshot();
+        let Some(item) = data
+            .categories
+            .iter()
+            .find(|c| c.id == cat_id)
+            .and_then(|c| c.sub_categories.iter().find(|s| s.id == sub_id))
+            .and_then(|s| s.items.iter().find(|i| i.id == item_id))
+            .cloned()
+        else {
+            return;
+        };
+        let name = self.make_input(window, cx, &t("Dialog.ItemName"), &item.name);
+        let path = self.make_input(window, cx, &t("Dialog.ItemPath"), &item.path);
+        let remark = self.make_input(window, cx, &t("Dialog.ItemRemark"), &item.remark);
+        let arguments = self.make_input(window, cx, &t("Dialog.ItemArguments"), &item.arguments);
+        self.dialog_error = None;
+        self.dialog = Some(MainDialog::ItemEdit {
+            cat_id,
+            sub_id,
+            item_id,
+            item_type: item.item_type,
+            name,
+            path,
+            remark,
+            arguments,
+            run_as_admin: item.run_as_admin,
+        });
+        cx.notify();
+    }
+
+    fn open_add_text_dialog(
+        &mut self,
+        sub_id: String,
+        item_type: LauncherItemType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        let placeholder = if item_type == LauncherItemType::Url {
+            t("Dialog.ItemUrl")
+        } else {
+            t("Dialog.ItemProtocol")
+        };
+        let path = self.make_input(window, cx, &placeholder, "");
+        let name = self.make_input(window, cx, &t("Dialog.ItemName"), "");
+        let remark = self.make_input(window, cx, &t("Dialog.ItemRemark"), "");
+        self.dialog_error = None;
+        self.dialog = Some(MainDialog::AddText {
+            sub_id,
+            item_type,
+            path,
+            name,
+            remark,
+        });
+        cx.notify();
+    }
+
+    fn open_uwp_picker(&mut self, sub_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let search = self.make_input(window, cx, &t("Main.UwpPicker.Search"), "");
+        self.dialog_error = None;
+        self.dialog = Some(MainDialog::UwpPicker {
+            sub_id,
+            search,
+            apps: Vec::new(),
+            selected: None,
+            loading: true,
+        });
+        let host = self.host.clone();
+        std::thread::spawn(move || {
+            let apps = crate::services::icon_service::get_installed_apps(false);
+            host.emit(HostEvent::UwpAppsLoaded(apps.clone()));
+            let mut any = false;
+            for app in &apps {
+                if host.cache_uwp_app_icon(&app.aumid) {
+                    any = true;
+                }
+                if any && apps.len() > 24 {
+                    // 分块通知界面，避免一次性提取过久
+                    host.emit(HostEvent::IconCacheUpdated);
+                    any = false;
+                }
+            }
+            if any {
+                host.emit(HostEvent::IconCacheUpdated);
+            }
+        });
+        cx.notify();
+    }
+
+    fn flush_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_action.take() else {
+            return;
+        };
+        match action {
+            PendingAction::OpenCategoryNew => self.open_category_dialog(None, window, cx),
+            PendingAction::OpenCategoryEdit(id) => self.open_category_dialog(id, window, cx),
+            PendingAction::OpenSubNew(cat_id) => self.open_sub_dialog(cat_id, None, window, cx),
+            PendingAction::OpenSubEdit(cat_id, sub_id) => {
+                self.open_sub_dialog(cat_id, Some(sub_id), window, cx)
+            }
+            PendingAction::OpenItemEdit {
+                cat_id,
+                sub_id,
+                item_id,
+            } => self.open_item_edit_dialog(cat_id, sub_id, item_id, window, cx),
+            PendingAction::Launch(item, admin) => self.launch_item(&item, admin, window, cx),
+            PendingAction::AddFromMenu { sub_id, kind } => match kind.as_str() {
+                "url" => self.open_add_text_dialog(sub_id, LauncherItemType::Url, window, cx),
+                "protocol" => {
+                    self.open_add_text_dialog(sub_id, LauncherItemType::Protocol, window, cx)
+                }
+                "uwp" => self.open_uwp_picker(sub_id, window, cx),
+                other => {
+                    let picked = match other {
+                        "folder" => platform::pick_folder(None),
+                        "exe" => platform::pick_open_file(Some("exe")),
+                        "lnk" => platform::pick_open_file(Some("lnk")),
+                        _ => platform::pick_open_file(None),
+                    };
+                    let Some(path) = picked else { return };
+                    let mut items =
+                        crate::services::launcher::resolve_dropped_paths(&[path.clone()]);
+                    if items.is_empty() {
+                        let ext = std::path::Path::new(&path)
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let item_type = match other {
+                            "folder" => LauncherItemType::Folder,
+                            "exe" => LauncherItemType::Exe,
+                            "lnk" => LauncherItemType::Lnk,
+                            _ if ext == "exe" => LauncherItemType::Exe,
+                            _ => LauncherItemType::File,
+                        };
+                        items.push(LauncherItem {
+                            name: item_default_name(&path),
+                            path,
+                            item_type,
+                            ..Default::default()
+                        });
+                    }
+                    self.add_items_to_sub(&sub_id, items);
+                }
+            },
+            PendingAction::RefreshSub(sub_id) => {
+                let (total, missing) = self.host.recheck_missing_async(sub_id);
+                if total == 0 {
+                    self.dialog = Some(MainDialog::Message {
+                        title: t("Main.Item.RefreshItems"),
+                        message: t("Main.Item.RefreshItems.Empty"),
+                    });
+                } else if missing > 0 {
+                    self.dialog = Some(MainDialog::Message {
+                        title: t("Main.Item.RefreshItems"),
+                        message: crate::i18n::tf(
+                            "Main.Item.RefreshItems.FoundMissing",
+                            &[&total.to_string(), &missing.to_string()],
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    fn save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog_ref) = self.dialog.as_ref() else {
+            return;
+        };
+        enum Kind {
+            Category,
+            Sub,
+            Manage,
+            Item,
+            AddText,
+            Uwp,
+            Confirm,
+            Message,
+        }
+        let kind = match dialog_ref {
+            MainDialog::CategoryEdit { .. } => Kind::Category,
+            MainDialog::SubEdit { .. } => Kind::Sub,
+            MainDialog::ManageSubs { .. } => Kind::Manage,
+            MainDialog::ItemEdit { .. } => Kind::Item,
+            MainDialog::AddText { .. } => Kind::AddText,
+            MainDialog::UwpPicker { .. } => Kind::Uwp,
+            MainDialog::Confirm { .. } => Kind::Confirm,
+            MainDialog::Message { .. } => Kind::Message,
+        };
+        match kind {
+            Kind::Category => {
+                let Some(MainDialog::CategoryEdit {
+                    category_id,
+                    name,
+                    icon,
+                    ..
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                let name_val = name.read(cx).value().trim().to_string();
+                if name_val.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                let mut data = self.host.launcher_snapshot();
+                if let Some(id) = category_id {
+                    if let Some(cat) = data.categories.iter_mut().find(|c| c.id == id) {
+                        cat.name = name_val;
+                        cat.icon = icon;
+                    }
+                } else {
+                    let mut sub = LauncherSubCategory::default();
+                    sub.name = t("Main.DefaultSubCategory");
+                    let mut cat = LauncherCategory::default();
+                    cat.name = name_val;
+                    cat.icon = icon;
+                    cat.sub_categories.push(sub);
+                    data.categories.push(cat);
+                    self.selected_category = data.categories.len() - 1;
+                    self.current_sub = None;
+                }
+                self.save_data(data);
+                self.ensure_selection();
+            }
+            Kind::Sub => {
+                let Some(MainDialog::SubEdit {
+                    cat_id,
+                    sub_id,
+                    name,
+                    icon,
+                    ..
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                let name_val = name.read(cx).value().trim().to_string();
+                if name_val.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                let mut data = self.host.launcher_snapshot();
+                if let Some(cat) = data.categories.iter_mut().find(|c| c.id == cat_id) {
+                    if let Some(id) = sub_id {
+                        if let Some(sub) = cat.sub_categories.iter_mut().find(|s| s.id == id) {
+                            sub.name = name_val;
+                            sub.icon = icon;
+                        }
+                    } else {
+                        let mut sub = LauncherSubCategory::default();
+                        sub.name = name_val;
+                        sub.icon = icon;
+                        cat.sub_categories.push(sub);
+                    }
+                }
+                self.save_data(data);
+                self.ensure_selection();
+            }
+            Kind::Manage | Kind::Message => {
+                self.dialog = None;
+            }
+            Kind::Item => {
+                let Some(MainDialog::ItemEdit {
+                    cat_id,
+                    sub_id,
+                    item_id,
+                    name,
+                    path,
+                    remark,
+                    arguments,
+                    run_as_admin,
+                    ..
+                }) = self.dialog.take()
+                else {
+                    return;
+                };
+                let name_val = name.read(cx).value().trim().to_string();
+                let path_val = path.read(cx).value().trim().to_string();
+                let remark_val = remark.read(cx).value().to_string();
+                let args_val = arguments.read(cx).value().to_string();
+                let mut data = self.host.launcher_snapshot();
+                for cat in &mut data.categories {
+                    if cat.id != cat_id {
+                        continue;
+                    }
+                    for sub in &mut cat.sub_categories {
+                        if sub.id != sub_id {
+                            continue;
+                        }
+                        if let Some(item) = sub.items.iter_mut().find(|i| i.id == item_id) {
+                            item.name = name_val.clone();
+                            item.path = path_val.clone();
+                            item.remark = remark_val.clone();
+                            item.arguments = args_val.clone();
+                            item.run_as_admin = run_as_admin;
+                            item.is_missing = is_item_missing(item.item_type, &item.path);
+                            break;
+                        }
+                        break;
+                    }
+                }
+                crate::services::icon_service::delete_item_icon_cache(&item_id);
+                self.save_data(data);
+            }
+            Kind::AddText => {
+                let Some(MainDialog::AddText {
+                    sub_id,
+                    item_type,
+                    path,
+                    name,
+                    remark,
+                }) = self.dialog.as_ref()
+                else {
+                    return;
+                };
+                let path_text = path.read(cx).value().trim().to_string();
+                let valid = if *item_type == LauncherItemType::Url {
+                    is_valid_url_input(&path_text)
+                } else {
+                    is_valid_protocol_input(&path_text)
+                };
+                if !valid {
+                    if !path_text.is_empty() {
+                        self.dialog_error = Some(if *item_type == LauncherItemType::Url {
+                            t("Dialog.UrlInvalid")
+                        } else {
+                            t("Dialog.ProtocolInvalid")
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+                let sub_id = sub_id.clone();
+                let item_type = *item_type;
+                let normalized = if item_type == LauncherItemType::Url {
+                    normalize_url_input(&path_text)
+                } else {
+                    path_text
+                };
+                let mut name_val = name.read(cx).value().trim().to_string();
+                if name_val.is_empty() {
+                    if item_type == LauncherItemType::Url {
+                        if let Ok(uri) = url::Url::parse(&normalized) {
+                            if let Some(host) = uri.host_str().filter(|h| !h.is_empty()) {
+                                name_val = host.to_string();
+                            } else {
+                                name_val = normalized.clone();
+                            }
+                        } else {
+                            name_val = normalized.clone();
+                        }
+                    } else {
+                        name_val = normalized.clone();
+                    }
+                }
+                let remark_val = remark.read(cx).value().trim().to_string();
+                self.dialog = None;
+                self.dialog_error = None;
+                self.add_items_to_sub(
+                    &sub_id,
+                    vec![LauncherItem {
+                        name: name_val,
+                        path: normalized,
+                        item_type,
+                        remark: remark_val,
+                        ..Default::default()
+                    }],
+                );
+            }
+            Kind::Uwp => {
+                let Some(MainDialog::UwpPicker {
+                    sub_id,
+                    apps,
+                    selected,
+                    ..
+                }) = self.dialog.as_ref()
+                else {
+                    return;
+                };
+                let Some(aumid) = selected.clone() else {
+                    return;
+                };
+                let app_name = apps
+                    .iter()
+                    .find(|a| a.aumid == aumid)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| aumid.clone());
+                let sub_id = sub_id.clone();
+                self.dialog = None;
+                self.add_items_to_sub(
+                    &sub_id,
+                    vec![LauncherItem {
+                        name: app_name,
+                        path: format!("{UWP_PATH_PREFIX}{aumid}"),
+                        item_type: LauncherItemType::Uwp,
+                        ..Default::default()
+                    }],
+                );
+            }
+            Kind::Confirm => {
+                let Some(MainDialog::Confirm { action, .. }) = self.dialog.take() else {
+                    return;
+                };
+                match action {
+                    ConfirmAction::DeleteCategory(cat_id) => {
+                        let mut data = self.host.launcher_snapshot();
+                        data.categories.retain(|c| c.id != cat_id);
+                        self.selected_category = 0;
+                        self.current_sub = None;
+                        self.save_data(data);
+                        self.ensure_selection();
+                    }
+                    ConfirmAction::DeleteItem {
+                        cat_id,
+                        sub_id,
+                        item_id,
+                    } => {
+                        let mut data = self.host.launcher_snapshot();
+                        for cat in &mut data.categories {
+                            if cat.id != cat_id {
+                                continue;
+                            }
+                            for sub in &mut cat.sub_categories {
+                                if sub.id == sub_id {
+                                    sub.items.retain(|i| i.id != item_id);
+                                    crate::services::icon_service::delete_item_icon_cache(
+                                        &item_id,
+                                    );
+                                }
+                            }
+                        }
+                        self.save_data(data);
+                    }
+                }
+            }
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    fn cancel_dialog(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.dialog, Some(MainDialog::Message { .. }) | Some(MainDialog::ManageSubs { .. })) {
+            self.dialog = None;
+        } else {
+            self.dialog = None;
+        }
+        self.dialog_error = None;
+        cx.notify();
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.control && keystroke.key.eq_ignore_ascii_case("f") {
+            self.search_open = true;
+            self.search_selected = 0;
+            self.menu = None;
+            self.search_input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        if self.search_open {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.search_open = false;
+                    cx.notify();
+                }
+                "down" => {
+                    let (_, results) = self.search_results(cx);
+                    if !results.is_empty() {
+                        self.search_selected =
+                            (self.search_selected + 1).min(results.len() - 1);
+                    }
+                    cx.notify();
+                }
+                "up" => {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                    cx.notify();
+                }
+                "enter" => {
+                    let (_, results) = self.search_results(cx);
+                    if let Some((item, _, _)) = results.get(self.search_selected).cloned() {
+                        self.search_open = false;
+                        self.launch_item(&item, false, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if keystroke.key == "escape" {
+            if self.dialog.is_some() {
+                self.dialog = None;
+                self.dialog_error = None;
+                cx.notify();
+            } else if self.menu.is_some() {
+                self.menu = None;
+                cx.notify();
+            } else {
+                self.hide_window();
+            }
+        }
+    }
+
+    fn search_results(&self, cx: &Context<Self>) -> (String, Vec<(LauncherItem, String, String)>) {
+        let query = self
+            .search_input
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .to_lowercase();
+        if query.is_empty() {
+            return (query, Vec::new());
+        }
+        let pinyin_query: String = query.chars().filter(|c| !c.is_whitespace()).collect();
+        let data = self.host.launcher_snapshot();
+        let mut results = Vec::new();
+        for cat in &data.categories {
+            for sub in &cat.sub_categories {
+                for item in &sub.items {
+                    let name_lower = item.name.to_lowercase();
+                    let (full_py, initials) = name_pinyin(&item.name);
+                    let matched = name_lower.contains(&query)
+                        || (!pinyin_query.is_empty()
+                            && (full_py.contains(&pinyin_query)
+                                || initials.contains(&pinyin_query)));
+                    if matched {
+                        results.push((item.clone(), cat.name.clone(), sub.name.clone()));
+                        if results.len() >= 50 {
+                            return (query, results);
+                        }
+                    }
+                }
+            }
+        }
+        (query, results)
+    }
+
+    fn render_category_icon(&self, icon: &str, size: f64, cx: &Context<Self>) -> AnyElement {
+        let _ = cx;
+        if size <= 0.0 || icon.trim().is_empty() {
+            return div().into_any_element();
+        }
+        if crate::services::icon_service::is_emoji_icon(icon) {
+            return div()
+                .w(px(size as f32))
+                .h(px(size as f32))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px((size as f32 - 2.0).max(12.0)))
+                .child(icon.to_string())
+                .into_any_element();
+        }
+        if let Some(png) = self.host.category_icon_png(icon) {
+            return img(ui::png_image(&png))
+                .w(px(size as f32))
+                .h(px(size as f32))
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+
+    fn render_item_icon(&self, item: &LauncherItem, size: f64) -> AnyElement {
+        if size <= 0.0 {
+            return div().into_any_element();
+        }
+        if let Some(png) = self.host.cached_item_icon(item) {
+            return img(ui::png_image(&png))
+                .w(px(size as f32))
+                .h(px(size as f32))
+                .into_any_element();
+        }
+        let glyph = match item.item_type {
+            LauncherItemType::Url | LauncherItemType::Protocol | LauncherItemType::Uwp => "🔗",
+            LauncherItemType::Folder => "📁",
+            _ => "📄",
+        };
+        div()
+            .w(px(size as f32))
+            .h(px(size as f32))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((size as f32).min(24.0)))
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn render_item_button(
+        &self,
+        item: &LauncherItem,
+        sub_id: &str,
+        settings: &AppSettings,
+        list_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let icon_size = settings.item_icon_size;
+        let text_size = settings.item_text_size;
+        let icon_el = self.render_item_icon(item, icon_size);
+        let cell_w = if list_mode {
+            0.0
+        } else {
+            settings.compute_item_cell_width()
+        };
+        let max_text_w = if list_mode {
+            9000.0
+        } else {
+            (cell_w - AppSettings::ITEM_BUTTON_CHROME_WIDTH - settings.item_horizontal_spacing - 4.0)
+                .max(20.0) as f32
+        };
+        let text_el = (text_size > 0.0).then(|| {
+            div()
+                .text_size(px(text_size as f32))
+                .text_color(colors.foreground)
+                .max_w(px(max_text_w))
+                .child(item.name.clone())
+                .into_any_element()
+        });
+        let content = match settings.item_text_position {
+            ItemTextPosition::Below => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .child(icon_el)
+                .when_some(text_el, |d, t| d.child(t)),
+            ItemTextPosition::Left => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .when_some(text_el, |d, t| d.child(t))
+                .child(icon_el),
+            ItemTextPosition::Right => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(icon_el)
+                .when_some(text_el, |d, t| d.child(t)),
+        };
+        let tooltip_text = {
+            let mut s = item.name.clone();
+            s.push('\n');
+            s.push_str(&format!("{}: {}", t("Main.Item.Tooltip.Path"), item.path));
+            if !item.remark.trim().is_empty() {
+                s.push('\n');
+                s.push_str(&format!("{}: {}", t("Main.Item.Tooltip.Remark"), item.remark));
+            }
+            if !item.arguments.trim().is_empty() {
+                s.push('\n');
+                s.push_str(&format!(
+                    "{}: {}",
+                    t("Main.Item.Tooltip.Arguments"),
+                    item.arguments
+                ));
+            }
+            s
+        };
+        let item_click = item.clone();
+        let item_ctx = item.clone();
+        let sub_id_ctx = sub_id.to_string();
+        let item_drop = item.clone();
+        let sub_for_drop = sub_id.to_string();
+        let activate_double = settings.item_activate_mode == ItemActivateMode::DoubleClick;
+        let h_margin = settings.item_horizontal_spacing / 2.0;
+        let v_margin = settings.item_vertical_spacing / 2.0;
+        let align = settings.item_content_alignment;
+        let button = div()
+            .id(format!("item-{}", item.id))
+            .flex()
+            .items_center()
+            .px(px(6.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(colors.border.opacity(0.35))
+            .bg(colors.group_box.opacity(0.75))
+            .cursor_pointer()
+            .hover(|s| s.bg(colors.list_hover).border_color(colors.border))
+            .when(list_mode, |d| d.w_full())
+            .when(!list_mode, |d| d.w(px(cell_w as f32)).min_h(px(48.)))
+            .when(align == ItemHorizontalAlignment::Left, |d| d.justify_start())
+            .when(align == ItemHorizontalAlignment::Center, |d| d.justify_center())
+            .when(align == ItemHorizontalAlignment::Right, |d| d.justify_end())
+            .mx(px(h_margin as f32))
+            .my(px(v_margin as f32))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone()).build(window, cx)
+            })
+            .on_drag(
+                ItemDrag {
+                    from_sub_id: sub_id.to_string(),
+                    item_id: item.id.clone(),
+                },
+                |_, _, _, cx| cx.new(|_| GhostView),
+            )
+            .on_drop(cx.listener(move |this, drag: &ItemDrag, _window, cx| {
+                this.handle_item_drop(drag, &sub_for_drop, &item_drop.id, cx);
+            }))
+            .child(content)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                if event.button == MouseButton::Right {
+                    cx.stop_propagation();
+                    let cat_id = this.current_category_id();
+                    this.menu = Some(MenuState {
+                        pos: event.position,
+                        kind: MenuKind::Item {
+                            cat_id,
+                            sub_id: sub_id_ctx.clone(),
+                            item_id: item_ctx.id.clone(),
+                        },
+                    });
+                    cx.notify();
+                }
+            }));
+        let button = if activate_double {
+            button.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.launch_item(&item_click, false, window, cx);
+                }
+            }))
+        } else {
+            button.on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                if this
+                    .suppress_click_until
+                    .map(|until| Instant::now() < until)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                this.launch_item(&item_click, false, window, cx);
+            }))
+        };
+        button.into_any_element()
+    }
+
+    fn handle_item_drop(
+        &mut self,
+        drag: &ItemDrag,
+        target_sub: &str,
+        target_item: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut data = self.host.launcher_snapshot();
+        let mut moved: Option<LauncherItem> = None;
+        'outer: for cat in &mut data.categories {
+            for sub in &mut cat.sub_categories {
+                if sub.id == drag.from_sub_id {
+                    if let Some(pos) = sub.items.iter().position(|i| i.id == drag.item_id) {
+                        moved = Some(sub.items.remove(pos));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let Some(item) = moved else { return };
+        for cat in &mut data.categories {
+            for sub in &mut cat.sub_categories {
+                if sub.id == target_sub {
+                    let insert_at = if target_item.is_empty() {
+                        sub.items.len()
+                    } else {
+                        sub.items
+                            .iter()
+                            .position(|i| i.id == target_item)
+                            .map(|p| p + 1)
+                            .unwrap_or(sub.items.len())
+                    };
+                    let idx = insert_at.min(sub.items.len());
+                    sub.items.insert(idx, item);
+                    self.save_data(data);
+                    self.suppress_click_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(400));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_category_drop(&mut self, drag: &CategoryDrag, target_cat: &str, cx: &mut Context<Self>) {
+        let mut data = self.host.launcher_snapshot();
+        let Some(from) = data.categories.iter().position(|c| c.id == drag.cat_id) else {
+            return;
+        };
+        let Some(to) = data.categories.iter().position(|c| c.id == target_cat) else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let cat = data.categories.remove(from);
+        data.categories.insert(to.min(data.categories.len()), cat);
+        self.save_data(data);
+        self.ensure_selection();
+        cx.notify();
+    }
+
+    fn render_panel(
+        &self,
+        settings: &AppSettings,
+        data: &LauncherData,
+        panel_width: f64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let Some(category) = data.categories.get(self.selected_category) else {
+            return div().into_any_element();
+        };
+        if category.sub_categories.is_empty() {
+            return div().size_full().into_any_element();
+        }
+        let active_id = self
+            .current_sub
+            .clone()
+            .filter(|id| category.sub_categories.iter().any(|s| &s.id == id))
+            .unwrap_or_else(|| category.sub_categories[0].id.clone());
+
+        let render_items = |sub: &LauncherSubCategory, cx: &mut Context<Self>| -> AnyElement {
+            let list_mode = settings.item_layout == ItemLayoutMode::List;
+            let cell_width = settings.compute_item_cell_width();
+            let sub_id = sub.id.clone();
+            let mut container = div()
+                .id(format!("items-{}", sub.id))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .p(px(4.))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    if event.button == MouseButton::Right {
+                        cx.stop_propagation();
+                        this.current_sub = Some(sub_id.clone());
+                        this.menu = Some(MenuState {
+                            pos: event.position,
+                            kind: MenuKind::BlankPanel {
+                                sub_id: sub_id.clone(),
+                            },
+                        });
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener({
+                    let sub_id = sub.id.clone();
+                    move |this, drag: &ItemDrag, _w, cx| {
+                        if drag.from_sub_id != sub_id {
+                            this.handle_item_drop(drag, &sub_id, "", cx);
+                        }
+                    }
+                }));
+            if sub.items.is_empty() {
+                return container
+                    .child(
+                        div()
+                            .p(px(16.))
+                            .text_color(colors.muted_foreground)
+                            .child(t("Main.Item.RefreshItems.Empty")),
+                    )
+                    .into_any_element();
+            }
+            if list_mode {
+                for item in &sub.items {
+                    container = container.child(self.render_item_button(
+                        item, &sub.id, settings, true, cx,
+                    ));
+                }
+            } else {
+                let cols = ((panel_width / cell_width.max(40.0)).floor() as usize).max(1);
+                for row_items in sub.items.chunks(cols) {
+                    let mut row = div().flex().flex_row().items_start().w_full();
+                    for item in row_items {
+                        row = row.child(self.render_item_button(
+                            item, &sub.id, settings, false, cx,
+                        ));
+                    }
+                    container = container.child(row);
+                }
+            }
+            container.into_any_element()
+        };
+
+        let header = |sub: &LauncherSubCategory, cx: &Context<Self>| -> AnyElement {
+            let icon_el = self.render_category_icon(&sub.icon, settings.sub_category_icon_size, cx);
+            let text = (settings.sub_category_text_size > 0.0).then(|| {
+                div()
+                    .text_size(px(settings.sub_category_text_size as f32))
+                    .child(sub.name.clone())
+                    .into_any_element()
+            });
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon_el)
+                .when_some(text, |d, t| d.child(t))
+                .into_any_element()
+        };
+
+        match settings.sub_category_style {
+            SubCategoryStyle::Card => {
+                let mut stack = div().id("card-panel").flex().flex_col().gap(px(10.)).p(px(8.));
+                for sub in &category.sub_categories {
+                    let sub_for_ctx = sub.id.clone();
+                    let card = div()
+                        .id(format!("card-{}", sub.id))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.group_box.opacity(0.65))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                            if event.button == MouseButton::Right {
+                                cx.stop_propagation();
+                                this.current_sub = Some(sub_for_ctx.clone());
+                                this.menu = Some(MenuState {
+                                    pos: event.position,
+                                    kind: MenuKind::BlankPanel {
+                                        sub_id: sub_for_ctx.clone(),
+                                    },
+                                });
+                                cx.notify();
+                            }
+                        }))
+                        .child(header(sub, cx))
+                        .child(render_items(sub, cx));
+                    stack = stack.child(card);
+                }
+                div().id("card-scroll").size_full().overflow_y_scroll().p(px(6.)).child(stack).into_any_element()
+            }
+            SubCategoryStyle::Tab => match settings.sub_category_tab_visual {
+                SubCategoryTabVisualStyle::Classic => {
+                    let active = active_id.clone();
+                    let mut tabs = div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .border_b_1()
+                        .border_color(colors.border);
+                    for sub in &category.sub_categories {
+                        let selected = sub.id == active;
+                        let sub_for_click = sub.id.clone();
+                        tabs = tabs.child(
+                            div()
+                                .id(format!("tab-{}", sub.id))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded_t(px(6.))
+                                .when(selected, |d| d.bg(colors.secondary))
+                                .hover(|s| s.bg(colors.list_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.current_sub = Some(sub_for_click.clone());
+                                    this.menu = None;
+                                    cx.notify();
+                                }))
+                                .child(header(sub, cx)),
+                        );
+                    }
+                    let active_sub = category
+                        .sub_categories
+                        .iter()
+                        .find(|s| s.id == active)
+                        .cloned();
+                    let content = match active_sub {
+                        Some(sub) => render_items(&sub, cx),
+                        None => div().into_any_element(),
+                    };
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(tabs)
+                        .child(div().id("panel-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .into_any_element()
+                }
+                SubCategoryTabVisualStyle::Highlight => {
+                    let active = active_id.clone();
+                    let mut tabs = div().flex().flex_row().gap(px(6.)).p(px(8.)).flex_wrap();
+                    for sub in &category.sub_categories {
+                        let selected = sub.id == active;
+                        let sub_for_click = sub.id.clone();
+                        tabs = tabs.child(
+                            div()
+                                .id(format!("hl-tab-{}", sub.id))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .when(selected, |d| d.bg(colors.secondary).font_weight(FontWeight::SEMIBOLD))
+                                .hover(|s| s.bg(colors.list_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.current_sub = Some(sub_for_click.clone());
+                                    this.menu = None;
+                                    cx.notify();
+                                }))
+                                .child(header(sub, cx))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(3.))
+                                        .mt(px(3.))
+                                        .rounded(px(1.5))
+                                        .bg(if selected {
+                                            colors.primary
+                                        } else {
+                                            colors.background.opacity(0.0)
+                                        }),
+                                ),
+                        );
+                    }
+                    let active_sub = category
+                        .sub_categories
+                        .iter()
+                        .find(|s| s.id == active)
+                        .cloned();
+                    let content = match active_sub {
+                        Some(sub) => render_items(&sub, cx),
+                        None => div().into_any_element(),
+                    };
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(tabs)
+                        .child(div().id("panel-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .into_any_element()
+                }
+            },
+        }
+    }
+
+    fn render_aux_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let settings = self.host.settings_snapshot();
+        let visible: Vec<&AuxiliaryFeature> = settings
+            .auxiliary_visible
+            .iter()
+            .filter_map(|id| AUXILIARY_FEATURES.iter().find(|f| f.id == id.as_str()))
+            .take(AUXILIARY_MAX_VISIBLE)
+            .collect();
+        let hidden: Vec<&AuxiliaryFeature> = AUXILIARY_FEATURES
+            .iter()
+            .filter(|f| !settings.auxiliary_visible.iter().any(|id| id == f.id))
+            .collect();
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .pt(px(8.))
+            .pb(px(4.))
+            .border_t_1()
+            .border_color(colors.border);
+        for feature in visible {
+            let id = feature.id.to_string();
+            let tooltip = t(feature.name_key);
+            let icon = aux_icon_image(feature.id);
+            bar = bar.child(
+                div()
+                    .id(format!("aux-{}", feature.id))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(52.))
+                    .h(px(44.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.list_hover))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.open_aux(&id, cx);
+                    }))
+                    .child(img(icon).w(px(26.)).h(px(26.))),
+            );
+        }
+        if !hidden.is_empty() {
+            bar = bar.child(
+                div()
+                    .id("aux-more")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(34.))
+                    .h(px(44.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.list_hover))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(t("Main.MoreFeatures"))
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.menu = Some(MenuState {
+                            pos: event.position,
+                            kind: MenuKind::MoreFeatures,
+                        });
+                        cx.notify();
+                    }))
+                    .child("⋯"),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    fn open_aux(&mut self, id: &str, cx: &mut Context<Self>) {
+        match id {
+            "todo" => crate::app::route_host_event(HostEvent::ShowAux(AuxWindow::Todo), cx),
+            "note" => crate::app::route_host_event(HostEvent::ShowAux(AuxWindow::Note), cx),
+            "clipboard" => {
+                crate::app::route_host_event(HostEvent::ShowAux(AuxWindow::Clipboard), cx)
+            }
+            "tools" => crate::app::route_host_event(HostEvent::ShowAux(AuxWindow::Tools), cx),
+            "wallpaper" => {
+                crate::app::route_host_event(HostEvent::ShowAux(AuxWindow::Wallpaper), cx)
+            }
+            _ => {
+                self.dialog = Some(MainDialog::Message {
+                    title: t("Dialog.Info"),
+                    message: t("Main.UnderDevelopment"),
+                });
+            }
+        }
+    }
+
+    fn render_search_overlay(
+        &self,
+        query: String,
+        results: Vec<(LauncherItem, String, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let hint = if query.is_empty() {
+            t("Main.Search.Hint")
+        } else if results.is_empty() {
+            t("Main.Search.NoResults")
+        } else {
+            t("Main.Search.Hint")
+        };
+        let mut list = div()
+            .id("search-results")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(360.))
+            .overflow_y_scroll();
+        for (idx, (item, cat_name, sub_name)) in results.iter().enumerate() {
+            let selected = idx == self.search_selected;
+            let item_for_click = item.clone();
+            let icon = self.host.cached_item_icon(item);
+            list = list.child(
+                div()
+                    .id(format!("search-{}", item.id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .when(selected, |d| d.bg(colors.secondary))
+                    .hover(|s| s.bg(colors.list_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.search_open = false;
+                        this.launch_item(&item_for_click, false, window, cx);
+                    }))
+                    .when_some(icon, |d, png| {
+                        d.child(img(ui::png_image(&png)).w(px(32.)).h(px(32.)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted_foreground)
+                                    .child(format!("{cat_name} › {sub_name}")),
+                            ),
+                    ),
+            );
+        }
+        div()
+            .id("search-overlay")
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .size_full()
+            .bg(ui::hsla_u32(0x00000066))
+            .flex()
+            .justify_center()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                this.search_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .mt(px(56.))
+                    .w(px(560.))
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.popover)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&self.search_input).w_full())
+                    .child(list)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.muted_foreground)
+                            .child(hint),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_menu(&self, menu: MenuState, data: &LauncherData, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let mut items: Vec<(String, Box<dyn Fn(&mut MainWindow, &mut Context<MainWindow>)>)> =
+            Vec::new();
+        match &menu.kind {
+            MenuKind::Category(idx) => {
+                let idx = *idx;
+                let cat_id = data.categories.get(idx).map(|c| c.id.clone());
+                let cat_name = data
+                    .categories
+                    .get(idx)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                items.push((
+                    t("Main.Category.Edit"),
+                    Box::new({
+                        let cat_id = cat_id.clone();
+                        move |this, cx| {
+                            this.pending_action = Some(PendingAction::OpenCategoryEdit(cat_id.clone()));
+                            cx.notify();
+                        }
+                    }),
+                ));
+                items.push((
+                    t("Main.Category.MoveUp"),
+                    Box::new(move |this, cx| {
+                        let mut data = this.host.launcher_snapshot();
+                        if idx > 0 && idx < data.categories.len() {
+                            data.categories.swap(idx - 1, idx);
+                            this.selected_category = idx - 1;
+                            this.save_data(data);
+                        }
+                        cx.notify();
+                    }),
+                ));
+                items.push((
+                    t("Main.Category.MoveDown"),
+                    Box::new(move |this, cx| {
+                        let mut data = this.host.launcher_snapshot();
+                        if idx + 1 < data.categories.len() {
+                            data.categories.swap(idx, idx + 1);
+                            this.selected_category = idx + 1;
+                            this.save_data(data);
+                        }
+                        cx.notify();
+                    }),
+                ));
+                items.push((
+                    t("Main.Category.Delete"),
+                    Box::new({
+                        let cat_id = cat_id.clone();
+                        let cat_name = cat_name.clone();
+                        move |this, cx| {
+                            let msg =
+                                crate::i18n::tf("Main.Category.DeleteConfirmContent", &[&cat_name]);
+                            this.dialog = Some(MainDialog::Confirm {
+                                title: t("Main.Category.DeleteConfirmTitle"),
+                                message: msg,
+                                action: ConfirmAction::DeleteCategory(cat_id.clone().unwrap_or_default()),
+                            });
+                            cx.notify();
+                        }
+                    }),
+                ));
+                items.push((
+                    t("Main.SubCategory.New"),
+                    Box::new({
+                        let cat_id = cat_id.clone();
+                        move |this, cx| {
+                            if let Some(cat_id) = cat_id.clone() {
+                                this.pending_action = Some(PendingAction::OpenSubNew(cat_id));
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ));
+                items.push((
+                    t("Main.SubCategory.Manage"),
+                    Box::new(move |this, cx| {
+                        if let Some(cat_id) = cat_id.clone() {
+                            this.dialog = Some(MainDialog::ManageSubs { cat_id });
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            MenuKind::CategoryBlank => {
+                items.push((
+                    t("Main.Category.New"),
+                    Box::new(|this, cx| {
+                        this.pending_action = Some(PendingAction::OpenCategoryNew);
+                        cx.notify();
+                    }),
+                ));
+            }
+            MenuKind::Item {
+                cat_id,
+                sub_id,
+                item_id,
+            } => {
+                let cat_id = cat_id.clone();
+                let sub_id = sub_id.clone();
+                let item_id = item_id.clone();
+                let item = data
+                    .categories
+                    .iter()
+                    .find(|c| c.id == cat_id)
+                    .and_then(|c| c.sub_categories.iter().find(|s| s.id == sub_id))
+                    .and_then(|s| s.items.iter().find(|i| i.id == item_id))
+                    .cloned();
+                if let Some(item) = item {
+                    items.push((
+                        t("Main.Item.RunAsAdmin"),
+                        Box::new({
+                            let item = item.clone();
+                            move |this, cx| {
+                                this.pending_action = Some(PendingAction::Launch(item.clone(), true));
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.OpenLocation"),
+                        Box::new({
+                            let item = item.clone();
+                            move |_this, _cx| {
+                                crate::services::launcher::open_containing_folder(&item);
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.CreateShortcut"),
+                        Box::new({
+                            let item = item.clone();
+                            move |this, cx| {
+                                if !crate::services::launcher::create_desktop_shortcut(&item) {
+                                    this.dialog = Some(MainDialog::Message {
+                                        title: t("Dialog.Error"),
+                                        message: crate::i18n::tf(
+                                            "Main.Item.CreateShortcutFailed",
+                                            &[&item.name],
+                                        ),
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.CopyPath"),
+                        Box::new({
+                            let item = item.clone();
+                            move |_this, _cx| {
+                                crate::services::launcher::copy_full_path(&item);
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.RefreshIcon"),
+                        Box::new({
+                            let item = item.clone();
+                            move |this, cx| {
+                                if !this.host.refresh_item_icon_async(item.clone()) {
+                                    this.dialog = Some(MainDialog::Message {
+                                        title: t("Dialog.Error"),
+                                        message: crate::i18n::tf(
+                                            "Main.Item.RefreshIconFailed",
+                                            &[&item.name],
+                                        ),
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.Edit"),
+                        Box::new({
+                            let cat_id = cat_id.clone();
+                            let sub_id = sub_id.clone();
+                            let item_id = item_id.clone();
+                            move |this, cx| {
+                                this.pending_action = Some(PendingAction::OpenItemEdit {
+                                    cat_id: cat_id.clone(),
+                                    sub_id: sub_id.clone(),
+                                    item_id: item_id.clone(),
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                    items.push((
+                        t("Main.Item.Delete"),
+                        Box::new({
+                            let cat_id = cat_id.clone();
+                            let sub_id = sub_id.clone();
+                            let item_id = item_id.clone();
+                            move |this, cx| {
+                                let mut data = this.host.launcher_snapshot();
+                                for cat in &mut data.categories {
+                                    if cat.id != cat_id {
+                                        continue;
+                                    }
+                                    for sub in &mut cat.sub_categories {
+                                        if sub.id == sub_id {
+                                            sub.items.retain(|i| i.id != item_id);
+                                            crate::services::icon_service::delete_item_icon_cache(
+                                                &item_id,
+                                            );
+                                        }
+                                    }
+                                }
+                                this.save_data(data);
+                                cx.notify();
+                            }
+                        }),
+                    ));
+                }
+            }
+            MenuKind::BlankPanel { sub_id } => {
+                let sub_id = sub_id.clone();
+                for (key, kind) in [
+                    ("Main.Item.Add.Exe", "exe"),
+                    ("Main.Item.Add.Lnk", "lnk"),
+                    ("Main.Item.Add.Folder", "folder"),
+                    ("Main.Item.Add.File", "file"),
+                    ("Main.Item.Add.Url", "url"),
+                    ("Main.Item.Add.Uwp", "uwp"),
+                    ("Main.Item.Add.Protocol", "protocol"),
+                ] {
+                    let sub = sub_id.clone();
+                    let kind = kind.to_string();
+                    items.push((
+                        t(key),
+                        Box::new(move |this, cx| {
+                            this.pending_action = Some(PendingAction::AddFromMenu {
+                                sub_id: sub.clone(),
+                                kind: kind.clone(),
+                            });
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let sub = sub_id.clone();
+                items.push((
+                    t("Main.Item.RefreshItems"),
+                    Box::new(move |this, cx| {
+                        this.pending_action = Some(PendingAction::RefreshSub(sub.clone()));
+                        cx.notify();
+                    }),
+                ));
+            }
+            MenuKind::MoreFeatures => {
+                let settings = self.host.settings_snapshot();
+                for feature in AUXILIARY_FEATURES.iter() {
+                    if !settings.auxiliary_visible.iter().any(|id| id == feature.id) {
+                        let id = feature.id.to_string();
+                        let label = t(feature.name_key);
+                        items.push((
+                            label,
+                            Box::new(move |this, cx| {
+                                this.open_aux(&id, cx);
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut panel = div()
+            .absolute()
+            .left(menu.pos.x)
+            .top(menu.pos.y)
+            .min_w(px(180.))
+            .bg(colors.popover)
+            .border_1()
+            .border_color(colors.border)
+            .rounded(px(8.))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .occlude();
+        for (idx, (label, action)) in items.into_iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .id(format!("menu-item-{}", idx))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.list_hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.menu = None;
+                        action(this, cx);
+                    }))
+                    .child(label),
+            );
+        }
+        div()
+            .id("menu-backdrop")
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .size_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let Some(dialog) = self.dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let content = match dialog {
+            MainDialog::CategoryEdit {
+                category_id,
+                name,
+                icon,
+                emoji_input,
+            } => {
+                let title = if category_id.is_some() {
+                    t("Main.Category.Edit")
+                } else {
+                    t("Main.Category.New")
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::section_title(title, cx))
+                    .child(Input::new(name).w_full())
+                    .child(self.render_icon_picker(icon, emoji_input, cx))
+                    .into_any_element()
+            }
+            MainDialog::SubEdit {
+                sub_id,
+                name,
+                icon,
+                emoji_input,
+                ..
+            } => {
+                let title = if sub_id.is_some() {
+                    t("Main.SubCategory.Edit")
+                } else {
+                    t("Main.SubCategory.New")
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::section_title(title, cx))
+                    .child(Input::new(name).w_full())
+                    .child(self.render_icon_picker(icon, emoji_input, cx))
+                    .into_any_element()
+            }
+            MainDialog::ManageSubs { .. } => self.render_manage_subs(cx),
+            MainDialog::ItemEdit {
+                item_type,
+                name,
+                path,
+                remark,
+                arguments,
+                run_as_admin,
+                ..
+            } => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(ui::section_title(t("Main.Item.Edit"), cx))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.muted_foreground)
+                        .child(format!(
+                            "{}: {}",
+                            t("Dialog.ItemTypeLabel"),
+                            t(item_type.label_key())
+                        )),
+                )
+                .child(ui::text_label(t("Dialog.ItemNameLabel"), 12.0, 0.8, cx))
+                .child(Input::new(name).w_full())
+                .child(ui::text_label(t("Dialog.ItemPathLabel"), 12.0, 0.8, cx))
+                .child(Input::new(path).w_full())
+                .child(ui::text_label(t("Dialog.ItemRemarkLabel"), 12.0, 0.8, cx))
+                .child(Input::new(remark).w_full())
+                .child(ui::text_label(t("Dialog.ItemArgumentsLabel"), 12.0, 0.8, cx))
+                .child(Input::new(arguments).w_full())
+                .child(
+                    div()
+                        .id("item-admin-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            if let Some(MainDialog::ItemEdit { run_as_admin, .. }) = &mut this.dialog {
+                                *run_as_admin = !*run_as_admin;
+                            }
+                            cx.notify();
+                        }))
+                        .child(if *run_as_admin { "☑" } else { "☐" })
+                        .child(t("Dialog.ItemRunAsAdmin")),
+                )
+                .into_any_element(),
+            MainDialog::AddText {
+                item_type,
+                path,
+                name,
+                remark,
+                ..
+            } => {
+                let path_val = path.read(cx).value().to_string();
+                let valid = if *item_type == LauncherItemType::Url {
+                    is_valid_url_input(&path_val)
+                } else {
+                    is_valid_protocol_input(&path_val)
+                };
+                let invalid = (!valid && !path_val.trim().is_empty())
+                    || self.dialog_error.is_some();
+                let title = if *item_type == LauncherItemType::Url {
+                    t("Main.Item.Add.Url")
+                } else {
+                    t("Main.Item.Add.Protocol")
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::section_title(title, cx))
+                    .child(ui::text_label(
+                        if *item_type == LauncherItemType::Url {
+                            t("Dialog.ItemUrlLabel")
+                        } else {
+                            t("Dialog.ItemProtocolLabel")
+                        },
+                        12.0,
+                        0.8,
+                        cx,
+                    ))
+                    .child(Input::new(path).w_full())
+                    .when(invalid, |d| {
+                        let msg = self.dialog_error.clone().unwrap_or_else(|| {
+                            if *item_type == LauncherItemType::Url {
+                                t("Dialog.UrlInvalid")
+                            } else {
+                                t("Dialog.ProtocolInvalid")
+                            }
+                        });
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(ui::hsla_u32(0xff6b6bff))
+                                .child(msg),
+                        )
+                    })
+                    .child(ui::text_label(t("Dialog.ItemNameLabel"), 12.0, 0.8, cx))
+                    .child(Input::new(name).w_full())
+                    .child(ui::text_label(t("Dialog.ItemRemarkLabel"), 12.0, 0.8, cx))
+                    .child(Input::new(remark).w_full())
+                    .into_any_element()
+            }
+            MainDialog::UwpPicker {
+                search,
+                apps,
+                selected,
+                loading,
+                ..
+            } => {
+                let query = search.read(cx).value().to_string().to_lowercase();
+                let filtered: Vec<_> = apps
+                    .iter()
+                    .filter(|a| {
+                        query.is_empty()
+                            || a.name.to_lowercase().contains(&query)
+                            || a.aumid.to_lowercase().contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+                let mut list = div()
+                    .id("uwp-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll();
+                if *loading {
+                    list = list.child(div().p(px(12.)).text_color(colors.muted_foreground).child("…"));
+                } else if filtered.is_empty() {
+                    list = list.child(
+                        div()
+                            .p(px(12.))
+                            .text_color(colors.muted_foreground)
+                            .child(t("Main.UwpPicker.Empty")),
+                    );
+                }
+                for app in filtered.iter().take(80) {
+                    let is_sel = selected.as_deref() == Some(app.aumid.as_str());
+                    let aumid = app.aumid.clone();
+                    let icon = self.host.cached_uwp_app_icon(&app.aumid);
+                    list = list.child(
+                        div()
+                            .id(format!("uwp-{}", app.aumid))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .when(is_sel, |d| d.bg(colors.secondary))
+                            .hover(|s| s.bg(colors.list_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                if let Some(MainDialog::UwpPicker { selected, .. }) =
+                                    &mut this.dialog
+                                {
+                                    *selected = Some(aumid.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .when_some(icon, |d, png| {
+                                d.child(img(ui::png_image(&png)).w(px(28.)).h(px(28.)))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .child(div().text_size(px(13.)).child(app.name.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(colors.muted_foreground)
+                                            .child(app.aumid.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(ui::section_title(t("Main.Item.Add.Uwp"), cx))
+                    .child(Input::new(search).w_full())
+                    .child(list)
+                    .into_any_element()
+            }
+            MainDialog::Confirm { title, message, .. } => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(ui::section_title(title.clone(), cx))
+                .child(div().text_size(px(13.)).child(message.clone()))
+                .into_any_element(),
+            MainDialog::Message { title, message } => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(ui::section_title(title.clone(), cx))
+                .child(div().text_size(px(13.)).child(message.clone()))
+                .into_any_element(),
+        };
+
+        // 底部按钮
+        let (primary_label, show_cancel) = match dialog {
+            MainDialog::ManageSubs { .. } | MainDialog::Message { .. } => (t("Dialog.Close"), false),
+            MainDialog::Confirm { .. } => (t("Dialog.Delete"), true),
+            _ => (t("Dialog.Save"), true),
+        };
+        let mut footer = div().flex().flex_row().justify_end().gap(px(8.)).pt(px(4.));
+        if show_cancel {
+            footer = footer.child(
+                ui::button("dialog-cancel", t("Dialog.Cancel"), ui::ButtonKind::Secondary, cx)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.cancel_dialog(cx))),
+            );
+        }
+        footer = footer.child(
+            ui::button("dialog-save", primary_label, ui::ButtonKind::Primary, cx)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_dialog(window, cx))),
+        );
+        div().flex().flex_col().gap(px(6.)).child(content).child(footer).into_any_element()
+    }
+
+    fn render_icon_picker(
+        &self,
+        icon: &str,
+        emoji_input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let mut col = div().flex().flex_col().gap(px(6.));
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("icon-none")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if icon.is_empty() { colors.primary } else { colors.border })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.set_dialog_icon("");
+                            cx.notify();
+                        }))
+                        .child(t("IconPicker.None")),
+                )
+                .child(
+                    div()
+                        .id("icon-upload")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            if let Some(path) = platform::pick_open_file(Some("png")) {
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    if let Ok(name) = save_uploaded_icon(&bytes) {
+                                        this.set_dialog_icon(&name);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(t("IconPicker.Upload")),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .text_size(px(12.))
+                        .text_color(colors.muted_foreground)
+                        .child(if icon.is_empty() {
+                            t("IconPicker.None")
+                        } else {
+                            icon.to_string()
+                        }),
+                ),
+        );
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(div().flex_1().child(Input::new(emoji_input)))
+                .child(
+                    div()
+                        .id("emoji-use")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(colors.secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            let value = match &this.dialog {
+                                Some(MainDialog::CategoryEdit { emoji_input, .. })
+                                | Some(MainDialog::SubEdit { emoji_input, .. }) => {
+                                    emoji_input.read(cx).value().to_string()
+                                }
+                                _ => String::new(),
+                            };
+                            if !value.trim().is_empty() {
+                                this.set_dialog_icon(value.trim());
+                            }
+                            cx.notify();
+                        }))
+                        .child(t("IconPicker.EmojiUse")),
+                ),
+        );
+        let mut grid = div()
+            .id("emoji-grid")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(2.))
+            .max_h(px(100.))
+            .overflow_y_scroll();
+        for emoji in EMOJI_LIST {
+            let selected = icon == emoji;
+            grid = grid.child(
+                div()
+                    .id(format!("emoji-{}", emoji))
+                    .w(px(30.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .when(selected, |d| d.bg(colors.secondary))
+                    .hover(|s| s.bg(colors.list_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.set_dialog_icon(emoji);
+                        cx.notify();
+                    }))
+                    .child(emoji.to_string()),
+            );
+        }
+        col = col.child(grid);
+        let system_icons = get_system_icons();
+        if !system_icons.is_empty() {
+            let mut row = div()
+                .id("sys-icon-row")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.))
+                .max_h(px(70.))
+                .overflow_y_scroll();
+            for name in system_icons.iter().take(60) {
+                let icon_name = name.clone();
+                let selected = icon == name;
+                let png = crate::services::icon_service::resolve_icon_png(name);
+                row = row.child(
+                    div()
+                        .id(format!("sysicon-{}", name))
+                        .w(px(34.))
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if selected { colors.primary } else { colors.border })
+                        .cursor_pointer()
+                        .when_some(png, |d, bytes| {
+                            d.child(img(ui::png_image(&bytes)).w(px(24.)).h(px(24.)))
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            this.set_dialog_icon(&icon_name);
+                            cx.notify();
+                        })),
+                );
+            }
+            col = col.child(row);
+        }
+        for (group_name, dir) in get_group_folders() {
+            if let Some(first_file) = crate::services::icon_service::get_group_icon_files(&dir)
+                .into_iter()
+                .next()
+            {
+                let _ = group_name;
+                let _ = first_file;
+            }
+        }
+        col.into_any_element()
+    }
+
+    fn set_dialog_icon(&mut self, value: &str) {
+        match &mut self.dialog {
+            Some(MainDialog::CategoryEdit { icon, .. }) => *icon = value.to_string(),
+            Some(MainDialog::SubEdit { icon, .. }) => *icon = value.to_string(),
+            _ => {}
+        }
+    }
+
+    fn render_manage_subs(&self, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors;
+        let data = self.host.launcher_snapshot();
+        let cat_id = match &self.dialog {
+            Some(MainDialog::ManageSubs { cat_id }) => cat_id.clone(),
+            _ => return div().into_any_element(),
+        };
+        let Some(cat) = data.categories.iter().find(|c| c.id == cat_id) else {
+            return div().into_any_element();
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(ui::section_title(t("Main.SubCategory.Manage"), cx));
+        for (idx, sub) in cat.sub_categories.iter().enumerate() {
+            let sub_id = sub.id.clone();
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(colors.group_box)
+                .child(div().flex_1().text_size(px(13.)).child(sub.name.clone()));
+            let actions = [
+                ("↑", idx > 0, 0usize),
+                ("↓", idx + 1 < cat.sub_categories.len(), 1),
+                ("✎", true, 2),
+                ("🗑", true, 3),
+            ];
+            for (label, enabled, action) in actions {
+                let cat_id = cat_id.clone();
+                let sub_id = sub_id.clone();
+                row = row.child(
+                    div()
+                        .id(format!("manage-sub-btn-{}-{}", sub_id, action))
+                        .w(px(26.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.list_hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            if !enabled {
+                                return;
+                            }
+                            if action == 2 {
+                                this.pending_action =
+                                    Some(PendingAction::OpenSubEdit(cat_id.clone(), sub_id.clone()));
+                                cx.notify();
+                                return;
+                            }
+                            let mut data = this.host.launcher_snapshot();
+                            for c in &mut data.categories {
+                                if c.id != cat_id {
+                                    continue;
+                                }
+                                match action {
+                                    0 if idx > 0 => c.sub_categories.swap(idx - 1, idx),
+                                    1 if idx + 1 < c.sub_categories.len() => {
+                                        c.sub_categories.swap(idx, idx + 1)
+                                    }
+                                    3 => c.sub_categories.retain(|s| s.id != sub_id),
+                                    _ => {}
+                                }
+                                break;
+                            }
+                            this.save_data(data);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            col = col.child(row);
+        }
+        let cat_id_add = cat_id.clone();
+        col = col.child(
+            div()
+                .id("manage-sub-add")
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .bg(colors.secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.pending_action = Some(PendingAction::OpenSubNew(cat_id_add.clone()));
+                    cx.notify();
+                }))
+                .child(t("Main.SubCategory.New")),
+        );
+        col.into_any_element()
+    }
+}
+
+fn name_pinyin(name: &str) -> (String, String) {
+    use pinyin::ToPinyin;
+    let mut full = String::new();
+    let mut initials = String::new();
+    for c in name.chars() {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        if let Some(py) = lower.to_pinyin() {
+            let plain = py.plain().to_lowercase();
+            full.push_str(&plain);
+            if let Some(first) = plain.chars().next() {
+                initials.push(first);
+            }
+        } else if c.is_ascii_alphanumeric() {
+            full.push(lower);
+            initials.push(lower);
+        }
+    }
+    (full, initials)
+}
+
+fn aux_icon_image(id: &str) -> Arc<Image> {
+    let bytes: &[u8] = match id {
+        "todo" => include_bytes!("../../assets/Icons/待办_64.png"),
+        "note" => include_bytes!("../../assets/Icons/随记_64.png"),
+        "clipboard" => include_bytes!("../../assets/Icons/剪贴板_64.png"),
+        "tools" => include_bytes!("../../assets/Icons/常用工具_64.png"),
+        "wallpaper" => include_bytes!("../../assets/Icons/必应每日壁纸_64.png"),
+        _ => include_bytes!("../../assets/logo/logo_64.png"),
+    };
+    ui::png_image(bytes)
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending(window, cx);
+        let colors = cx.theme().colors;
+        let settings = self.host.settings_snapshot();
+        let data = self.host.launcher_snapshot();
+        let title = self.title();
+        let viewport = window.viewport_size();
+        let right_width = (f32::from(viewport.width) as f64 - self.left_pane_width - 16.0).max(100.0);
+        let panel_bg = colors.background.opacity(0.94);
+
+        // 标题栏
+        let title_bar = div()
+            .id("main-titlebar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(px(48.))
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .pl(px(12.))
+                    .flex_1()
+                    .child(img(ui::logo_image(64)).w(px(20.)).h(px(20.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.foreground)
+                            .child(title),
+                    ),
+            )
+            .child(
+                div()
+                    .id("main-settings-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.))
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.secondary))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(t("Main.SettingsTooltip"))
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
+                        crate::app::open_settings(Some(SettingsPage::General), cx);
+                    }))
+                    .child(div().text_size(px(15.)).child("⚙")),
+            )
+            .child(
+                div()
+                    .id("main-close-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Close)
+                    .hover(|s| s.bg(colors.secondary))
+                    .child(div().text_size(px(14.)).child("✕")),
+            );
+
+        // 左侧分类列表
+        let mut left_list = div()
+            .id("category-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(6.));
+        for (idx, cat) in data.categories.iter().enumerate() {
+            let selected = idx == self.selected_category;
+            let cat_id = cat.id.clone();
+            let cat_id_click = cat.id.clone();
+            let icon_pos = settings.category_icon_position;
+            let icon_size = settings.category_icon_size;
+            let text_size = settings.category_text_size;
+            let align = settings.category_alignment;
+            let icon_el = self.render_category_icon(&cat.icon, icon_size, cx);
+            let text_el = (text_size > 0.0).then(|| {
+                div()
+                    .text_size(px(text_size as f32))
+                    .text_color(colors.foreground)
+                    .child(cat.name.clone())
+                    .into_any_element()
+            });
+            let mut row = div()
+                .id(format!("cat-{}", cat.id))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(colors.secondary))
+                .hover(|s| s.bg(colors.list_hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    let _ = &cat_id_click;
+                    this.selected_category = idx;
+                    this.current_sub = None;
+                    this.ensure_selection();
+                    this.menu = None;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    if event.button == MouseButton::Right {
+                        cx.stop_propagation();
+                        this.selected_category = idx;
+                        this.current_sub = None;
+                        this.ensure_selection();
+                        this.menu = Some(MenuState {
+                            pos: event.position,
+                            kind: MenuKind::Category(idx),
+                        });
+                        cx.notify();
+                    }
+                }))
+                .on_drag(
+                    CategoryDrag {
+                        cat_id: cat_id.clone(),
+                    },
+                    |_, _, _, cx| cx.new(|_| GhostView),
+                )
+                .on_drop(cx.listener({
+                    let cat_id = cat_id.clone();
+                    move |this, drag: &CategoryDrag, _w, cx| {
+                        this.handle_category_drop(drag, &cat_id, cx);
+                    }
+                }));
+            match icon_pos {
+                CategoryIconPosition::Left => {
+                    row = row.child(icon_el).when_some(text_el, |d, t| d.child(t));
+                }
+                CategoryIconPosition::Right => {
+                    row = row.when_some(text_el, |d, t| d.child(t)).child(icon_el);
+                }
+            }
+            let row = match align {
+                ItemHorizontalAlignment::Left => row.justify_start(),
+                ItemHorizontalAlignment::Center => row.justify_center(),
+                ItemHorizontalAlignment::Right => row.justify_end(),
+            };
+            left_list = left_list.child(row);
+        }
+        let aux_bar = self.render_aux_bar(cx);
+        let left_pane = div()
+            .id("left-pane")
+            .w(px(self.left_pane_width as f32))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                if event.button == MouseButton::Right {
+                    this.menu = Some(MenuState {
+                        pos: event.position,
+                        kind: MenuKind::CategoryBlank,
+                    });
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id("cat-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(left_list),
+            )
+            .child(aux_bar);
+
+        // 分隔条
+        let splitter = div()
+            .id("main-splitter")
+            .w(px(8.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                if event.button == MouseButton::Left
+                    && !this.host.settings_snapshot().lock_size
+                {
+                    this.splitter_dragging = true;
+                    cx.notify();
+                }
+            }))
+            .child(div().w(px(1.)).h_full().bg(colors.border));
+
+        let panel = self.render_panel(&settings, &data, right_width, cx);
+
+        let root_content = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(8.))
+            .pb(px(8.))
+            .child(left_pane)
+            .child(splitter)
+            .child(div().flex_1().min_w(px(0.)).h_full().child(panel));
+
+        let mut root = div()
+            .id("main-root")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(panel_bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.splitter_dragging && event.dragging() {
+                    let x = f32::from(event.position.x) as f64 + 8.0;
+                    let max = (f32::from(window.viewport_size().width) as f64 - 300.0).max(120.0);
+                    this.left_pane_width = x.clamp(120.0, max);
+                    let width = this.left_pane_width;
+                    this.host.update_settings_quiet(|s| s.left_pane_width = width);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                if this.splitter_dragging {
+                    this.splitter_dragging = false;
+                    let width = this.left_pane_width;
+                    this.host.update_settings_quiet(|s| s.left_pane_width = width);
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                let paths: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                let items = crate::services::launcher::resolve_dropped_paths(&paths);
+                if !items.is_empty() {
+                    if let Some(sub_id) = this.current_sub.clone() {
+                        this.add_items_to_sub(&sub_id, items);
+                    }
+                }
+                cx.notify();
+            }))
+            .child(title_bar)
+            .child(root_content);
+
+        if self.search_open {
+            let (query, results) = self.search_results(cx);
+            root = root.child(self.render_search_overlay(query, results, cx));
+        }
+        if let Some(menu) = self.menu.clone() {
+            root = root.child(self.render_menu(menu, &data, cx));
+        }
+        if self.dialog.is_some() {
+            let panel_el = self.render_dialog(cx);
+            root = root.child(
+                div()
+                    .id("dialog-modal")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(ui::hsla_u32(0x00000080))
+                    .occlude()
+                    .child(
+                        div()
+                            .id("main-dialog-panel")
+                            .max_h(viewport.height - px(40.))
+                            .overflow_y_scroll()
+                            .bg(colors.popover)
+                            .border_1()
+                            .border_color(colors.border)
+                            .rounded(px(10.))
+                            .p(px(16.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .w(px(match &self.dialog {
+                                Some(MainDialog::CategoryEdit { .. }) | Some(MainDialog::SubEdit { .. }) => 460.,
+                                Some(MainDialog::UwpPicker { .. }) => 480.,
+                                _ => 420.,
+                            }))
+                            .child(panel_el),
+                    ),
+            );
+        }
+        root
+    }
+}

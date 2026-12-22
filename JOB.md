@@ -1,5 +1,49 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-22 v2.0.0：Rust + GPUI Kit 全量重构）
+
+### 项目理解
+- Daen Launcher：Daen 的 Windows 快捷启动工具（分类/子分类/项目启动器 + 待办/随手记/剪贴板/常用工具/必应每日壁纸 + 设置/数据导入导出/自动更新）。
+- v2.0.0 起完全使用 Rust + GPUI Kit 重写；原 C# / WinUI 3 版本保留在本地分支 `archive/csharp`。
+
+### 技术架构
+- 单 crate Rust 工程（`Cargo.toml`，edition 2024，版本 2.0.0），依赖 `gpui-kit = "=1.0.0"`、`windows 0.101`、`ureq`、`image`、`aes/sm4`、`qrcode`、`zip`、`pinyin`、`md-5`、`sha1`、`rfd` 等。
+- 模块划分：
+  - `src/models.rs`：所有数据模型（PascalCase 字段、枚举字符串，兼容旧 data JSON）。
+  - `src/store.rs`：数据目录解析（exe 同级 `data\`，不可写回退 `%LocalAppData%\DaenLauncher\data`）、原子写 + `.bak` + 损坏备份。
+  - `src/i18n.rs`：内嵌 zh-CN/en-US 语言包释放到 `data\language`、自定义语言、回退英文。
+  - `src/tools/`：crypto（SM4/AES 全模式全填充，CFB/OFB 按 BouncyCastle 16 位块语义兼容）、text/format（JSON/XML/SQL）/misc（行求和/curl/文件名/密码/UUID/时间戳/二维码/颜色转换）。
+  - `src/platform/`：`win.rs`（窗口定位/DPI/注册表/ShellExecute/单实例/屏幕取色/文件对话框）、`icon.rs`（系统/UWP/协议/外部图标提取转 PNG）、`shell.rs`（.lnk/.url 解析与创建）、`clipboard.rs`（文本/DIB/PNG/文件读写）、`tray.rs`（托盘图标/原生菜单/全局快捷键/低级鼠标键盘钩子，独立消息线程）。
+  - `src/services/`：`proxy`（None/System/Http/Socks5）、`webnote`（webnote.cc 云同步与序列化）、`clipboard_service`（800ms 序列号轮询）、`wallpaper_service`（必应元数据/下载/设置桌面/自动更换）、`icon_service`（分类图标/项目图标缓存/favicon/已安装 UWP 应用）、`update_service`（GitHub Releases 检查/下载/批处理替换重启）、`time_sync`（NTP/HTTP 授时 + PowerShell runas Set-Date）、`wifi`（netsh 解析）、`data_ops`（zip 导出/导入/删除）、`launcher`（启动/打开位置/桌面快捷方式/拖入解析）。
+  - `src/state.rs`：`Host` 共享状态与事件总线（smol channel 多订阅者），设置/启动器/待办/随手记/剪贴板/加解密配置/壁纸/更新状态及云同步读写方法。
+  - `src/app.rs`：单实例、Host 初始化、窗口注册与按需创建、全局事件路由、窗口几何 500ms 自动保存。
+  - `src/ui/`：`main_window`（分类/Tab Classic&Highlight/Card/等宽网格与列表/拖拽/搜索拼音/右键菜单/图标选择器/对话框）、`settings_window`（10 个设置页）、`todo_window`、`note_window`、`clipboard_window`、`tools_window`（全部工具页）、`wallpaper_window`、公共 `ui/mod.rs`。
+- 资源：`assets/logo`、`assets/Icons`、`assets/languages`、`assets/appconfig.json`；`build.rs` 用 `embed-resource` 嵌入图标（资源 ID 1）与版本信息 2.0.0。
+
+### 关键决策
+- 直接复用 GPUI Kit 1.0.0 与 GPUI Component，界面交互组件（按钮/勾选/选项芯片/步进器）用自定义 GPUI 元素以保持风格可控。
+- 多窗口复用宿主的 GPUI `Window`，关闭按钮通过 `Window::on_window_should_close` 拦截隐藏，退出时放行。
+- 托盘/热键/钩子放在独立消息循环线程；所有异步任务通过 `Host::emit` + 每个窗口的 `spawn_in` 监听循环回到 UI 线程。
+- 图标在后台线程预取并缓存；渲染线程只读缓存，UWP 选择器图标分块预取避免阻塞。
+- 云同步沿用 webnote.cc 协议：todo 用 `DaenLauncher-Todo` 单条目覆盖写；note 每条 `DaenLauncher-Note-{32位id}` 并保留 foreign 条目；token 单次使用，保存前重新 fetch。
+- CFB/OFB 为兼容旧密文按 BouncyCastle 实际 16 位块（2 字节）实现；GCM 空 IV 补 12 字节 0。
+
+### 当前进度
+- 已完成：核心数据/存储/国际化、全部服务与平台能力、主窗口/设置/待办/随手记/剪贴板/常用工具/壁纸窗口、版本 2.0.0、build.bat/clean.bat、updateLog 2.0.0、README/README_EN、AGENTS 更新、C# 归档分支 `archive/csharp`。
+- 验证：`cargo check` 通过；`cargo test` 4 项核心测试（SM4 标准向量、AES-GCM、CFB/OFB/CTR、URL 校验）全部通过；debug/release 启动主窗口及设置/待办/随手记/剪贴板/常用工具/必应壁纸窗口均正常显示；单实例与托盘/自启路径已验证；release 静态 CRT 单文件约 32MB 并复制到 `build\DaenLauncher.exe`。
+
+### 待办事项
+- 若需要：补充自动化 UI 交互回归测试、进一步打磨视觉细节（原始 WinUI 视觉还原度）、云同步真实账号联调。
+
+### 踩过的坑
+- GPUI `Window::window_handle()` 是 inherent 方法返回 `AnyWindowHandle`，取 HWND 须显式调用 `raw_window_handle::HasWindowHandle::window_handle(window)`。
+- GPUI `.on_mouse_down` / `.on_mouse_up` 需要显式传入 `MouseButton`；`.overflow_y_scroll()` 等属于 `StatefulInteractiveElement`，且元素需有 `.id()`。
+- `Pixels` 字段不可直接 `.0`，用 `f32::from(pixels)`；颜色用 `Hsla::from(rgba(u32))`。
+- `Context<T>` 实现了 `DerefMut<Target=App>`，可直接把 `cx` 传给 `gpui_kit::open_window` 等接收 `&mut App` 的函数。
+- 不同窗口实体类型不同，不能作为同一个 `match` 的返回值统一 `Task` 类型，需各分支分别 detach。
+- `InputState/TextareaState::set_value` 需要额外 `&mut Window` 参数；在无窗口的回调里改用标记位在 `render` 中处理。
+
+
 # Daen Launcher 项目记忆
 
 ## 项目理解

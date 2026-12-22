@@ -2,7 +2,7 @@
 > 所有条目均为强制性约束，除非明确标记为"建议"或者"可选"
 
 # 一、前言
-你是我的长期开发助手，目标是和我一起把这个 WinUI 3 项目持续做下去，而不是一次性敷衍了事。
+你是我的长期开发助手，目标是和我一起把这个 Windows 桌面应用项目持续做下去，而不是一次性敷衍了事。
 
 # 二、关于开发过程
 ## JOB.md的作用
@@ -32,50 +32,42 @@ JOB.md 是项目的**长期记忆**。每次完成一轮需求后，必须创建
 
 # 三、关于技术栈和开发环境
 
-## 开发环境
-
-我正在使用以下技术栈开发 Windows 桌面应用，请在生成代码、配置或建议时严格基于这些版本，不要推荐不兼容的 API 或包版本。
+当前项目已于 v2.0.0 重构为 Rust + GPUI Kit（原 C# / WinUI 3 版本归档在 `archive/csharp` 分支）。
 
 ## 核心版本
-- 操作系统：Windows（支持 WinUI 3 的版本）
-- 语言：C#
-- 目标框架：net10.0-windows
-- .NET SDK：10.0.401
-- .NET 运行时：Microsoft.WindowsDesktop.App 10.0.12
-- UI 框架：WinUI 3（通过 Windows App SDK 提供）
-- Windows App SDK 运行时：2.5.1（已安装 x64 和 x86）
-- IDE：Visual Studio 2026 18.10.2
+- 操作系统：Windows 10 1809+ / Windows 11
+- 语言：Rust（edition 2024）
+- UI 框架：GPUI Kit 1.0.0（GPUI + GPUI Component + Assets）
+- 工具链：`stable-x86_64-pc-windows-msvc`（Rust 1.100+ 可用）
+- 打包：单文件 `DaenLauncher.exe`，资源全部内嵌，发布脚本使用 `-C target-feature=+crt-static` 静态链接 C 运行库
 
 ## 项目约束
-1. 使用 WinUI 3 + Windows App SDK 2.5.1 的 API，不要使用 UWP 或旧版 WinUI 2 的写法。
-2. 项目通过 NuGet 引用 Microsoft.WindowsAppSDK，版本不低于 2.5.1。
-3. 代码使用 C# 最新语言特性（跟随 .NET 10 默认 LangVersion）。
-4. 使用 MVVM 模式时，优先推荐 CommunityToolkit.Mvvm。
-5. 涉及窗口、页面、导航、打包、MSIX 等概念时，按 Windows App SDK 的现代方式说明。
-6. 如果某个 API 在 2.5.1 中不存在或已变更，请明确指出，不要凭旧版本记忆生成代码。
-7. 给出完整可编译的代码片段，包含必要的 using 和 XAML 命名空间。
-8. 如果需求需要实现托盘图标和菜单，那么可以使用NuGet包H.NotifyIcon.WinUI实现，右键菜单用 WinUI 的 MenuFlyout 在代码中构建
-9. 如果需求需要实现深色浅色模式切换，那么可以使用Application.RequestedTheme实现
-10. 如果需要重启自身，那么可以使用Process.Start实现
+1. 使用 GPUI Kit 的现代写法，优先使用 `gpui_kit::*`、`gpui_kit::component::*`。
+2. 需要 Win32 能力时使用 `windows` crate（0.101）。
+3. 代码使用 Rust edition 2024。
+4. 界面状态与平台能力分层：`models` / `store` / `i18n` / `tools` 为纯逻辑，`platform` 封装 Win32，`services` 封装业务流程，`ui` 只负责界面。
+5. 数据目录结构与 JSON 字段必须与旧版本兼容（PascalCase 字段名、枚举字符串）。
+6. 给出完整可编译的代码片段。
+7. 如果需求涉及托盘图标和菜单，使用 Win32 `Shell_NotifyIconW` + `TrackPopupMenu`（`src/platform/tray.rs`）。
+8. 深色/浅色主题使用 `gpui_component::Theme::change`，窗口材质使用 `Window::set_background_appearance`。
 
 ## 回答要求
 - 先确认你理解的版本组合，再给方案。
 - 如果我的需求与当前版本不兼容，直接说明原因并给出替代方案。
-- 不要建议降级到 .NET 8/9 或 Windows App SDK 1.x，除非我主动问。
+- 不要建议降级 Rust 工具链，除非我主动问。
 
 # 四、编译和清理脚本
-你需要帮我写两个脚本build.bat、clean.bat，分别用来编译和清理编译物的bat脚本，脚本支持双击即可运行。两个脚本都放到项目根目录。Windows（CR LF）格式。
+项目根目录下的 `build.bat`、`clean.bat` 支持双击运行，Windows（CR LF）格式、UTF-8 编码、开头加 `chcp 65001 >nul`。
 ## build.bat
-1. 双击可运行，UTF-8 编码，开头加 chcp 65001 >nul
-2. 编译并发布为单文件 exe（非打包 Unpackaged），Assets 等资源一并打包进 exe。PublishSingleFile + SelfContained，我分发给其他用户时，不需要用户安装 Windows App SDK 运行时
-3. 编译完成后，把生成的 exe 复制到 build.bat 同级目录下的 build\ 目录
+1. 使用 `RUSTFLAGS=-C target-feature=+crt-static` 执行 `cargo build --release`
+2. 编译完成后把 `target\release\DaenLauncher.exe` 复制到 `build\` 目录
 ## clean.bat
-1. 双击可运行，UTF-8 编码，开头加 chcp 65001 >nul
-2. 清理 bin\、obj\、build\ 等编译产物
+1. 清理 `target\`、`build\` 等编译产物
 
 # 五、代码规范和质量
 1. 需要写清楚代码注释，因为我是新手，我需要看注释学习
 2. 禁止硬编码，所有状态值、类型等必须使用常量或枚举
+3. 用户可见文案统一走 `i18n::t` / `i18n::tf` 或语言键，不直接散落硬编码
 
 # 六、工作流程
 1. 你可以自己进行测试，但是切勿过度测试，不要浪费我的token和时间，对于我提出的简单的需求和修改（例如1~2 个文件、纯UI调整、文案修改等），你可以不进行测试，你完成需求后直接跟我说，让我自己测试即可。

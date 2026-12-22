@@ -7,7 +7,7 @@ publish/
 
 # 运行期数据（配置、语言、图标、启动器数据）
 data/
-src/DaenLauncher/data/
+assets/data/
 
 # 删除前的备份区（见 AGENTS.md 第八节）
 .trash/
@@ -16,3 +16,8 @@ src/DaenLauncher/data/
 .vs/
 *.user
 *.suo
+# Rust
+target/
+Cargo.lock.bak
+*.pdb
+.idea/

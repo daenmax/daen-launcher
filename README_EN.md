@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | English
 
-Daen's Windows quick launcher — a lightweight, fast, and highly customizable Windows desktop launcher built with WinUI 3, featuring a native Fluent design, light/dark theme support, and cloud sync.
+A lightweight, fast and highly customizable Windows desktop launcher built with Rust + GPUI Kit, supporting light/dark themes and cloud sync.
 
 ## Features
 See the preview images at the bottom
@@ -89,32 +89,32 @@ The feature bar at the bottom-left of the main window lets you check the feature
 
 ## Build from Source
 
-**Requirements**: Windows 10 1809+ / Windows 11, .NET SDK 10.0.401, Visual Studio 2026 (or any build environment with the .NET 10 SDK)
+**Requirements**: Windows 10 1809+ / Windows 11, Rust toolchain `stable-x86_64-pc-windows-msvc` (edition 2024, Rust 1.100+)
 
 ```bat
 :: Double-click build.bat in the project root
-:: Builds a self-contained single-file exe (with all resources) to build\DaenLauncher.exe
+:: Builds a single self-contained exe with all resources embedded into build\DaenLauncher.exe
 ```
 
-Or use the command line:
+Or from the command line:
 
 ```bash
-dotnet publish DaenLauncher/DaenLauncher.csproj -c Release -r win-x64
+cargo build --release
 ```
 
-`clean.bat` cleans bin / obj / build and other build outputs in one click.
+`clean.bat` removes `target`, `build` and other build artifacts.
 
 ## Tech Stack
 
 | Item | Description |
 | --- | --- |
-| UI framework | WinUI 3 (Windows App SDK 2.5.1) |
-| Language / runtime | C# (.NET 10) |
-| System tray | H.NotifyIcon.WinUI |
-| Packaging | Unpackaged + SelfContained + PublishSingleFile (about 130 MB single file) |
-| Data storage | JSON files (atomic writes + .bak backup + cache recovery) |
-| Internationalization | Embedded zh-CN / en-US language packs, supports custom language files |
-| Single instance | Named mutex + activation event |
+| UI Framework | GPUI Kit (GPUI + GPUI Component) |
+| Language | Rust (edition 2024) |
+| System Tray | Win32 Shell_NotifyIcon with native menu |
+| Packaging | Single Rust executable (embedded resources, no extra runtime) |
+| Data Storage | JSON files (atomic writes + .bak backup + cache recovery) |
+| Internationalization | Embedded zh-CN / en-US packs plus custom language files |
+| Single Instance | Named mutex + activation event |
 
 ## More Tutorials
 - [Other tutorials (Chinese)](./其他教程.md)

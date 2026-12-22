@@ -1,29 +1,26 @@
 @echo off
 chcp 65001 >nul
 echo ============================================
-echo   Daen Launcher 编译发布脚本
+echo   Daen Launcher 编译发布脚本（Rust + GPUI Kit）
 echo ============================================
 
 cd /d "%~dp0"
 
-echo.
-echo [1/3] 还原 NuGet 依赖...
-dotnet restore DaenLauncher\DaenLauncher.csproj
+where cargo >nul 2>nul
 if %errorlevel% neq 0 (
-    echo 还原依赖失败！
-    pause
-    exit /b 1
+    if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
+        set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+    ) else (
+        echo 未找到 cargo，请先安装 Rust 工具链（stable-x86_64-pc-windows-msvc）。
+        pause
+        exit /b 1
+    )
 )
 
 echo.
-echo [2/3] 发布单文件 exe（自包含，无需用户安装运行时）...
-dotnet publish DaenLauncher\DaenLauncher.csproj -c Release -r win-x64 --self-contained true ^
-  -p:Platform=x64 ^
-  -p:WindowsPackageType=None ^
-  -p:WindowsAppSDKSelfContained=true ^
-  -p:PublishSingleFile=true ^
-  -p:IncludeNativeLibrariesForSelfExtract=true ^
-  -p:EnableCompressionInSingleFile=true
+echo [1/2] 编译发布版本（静态链接 C 运行库，单文件 exe）...
+set "RUSTFLAGS=-C target-feature=+crt-static"
+cargo build --release
 if %errorlevel% neq 0 (
     echo 编译失败！
     pause
@@ -31,9 +28,9 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [3/3] 复制产物到 build\ 目录...
+echo [2/2] 复制产物到 build\ 目录...
 if not exist build mkdir build
-copy /y "DaenLauncher\bin\x64\Release\net10.0-windows10.0.22621.0\win-x64\publish\DaenLauncher.exe" "build\DaenLauncher.exe" >nul
+copy /y "target\release\DaenLauncher.exe" "build\DaenLauncher.exe" >nul
 if %errorlevel% neq 0 (
     echo 复制产物失败！
     pause

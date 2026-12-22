@@ -2,7 +2,7 @@
 
 简体中文 | [English](README_EN.md)
 
-Daen 的 Windows 快捷启动工具 —— 一个轻量、快速、可高度自定义的 Windows 桌面启动器，基于 WinUI 3 构建，原生 Fluent 设计，支持深浅色主题和云同步。
+Daen 的 Windows 快捷启动工具 —— 一个轻量、快速、可高度自定义的 Windows 桌面启动器，基于 Rust + GPUI Kit 构建，支持深浅色主题和云同步。
 
 ## 功能特性
 预览图见最下方
@@ -89,29 +89,29 @@ Daen 的 Windows 快捷启动工具 —— 一个轻量、快速、可高度自�
 
 ## 从源码构建
 
-**环境要求**：Windows 10 1809+ / Windows 11，.NET SDK 10.0.401，Visual Studio 2026（或任意带 .NET 10 SDK 的构建环境）
+**环境要求**：Windows 10 1809+ / Windows 11，Rust 工具链 `stable-x86_64-pc-windows-msvc`（edition 2024，Rust 1.100+）
 
 ```bat
 :: 双击项目根目录的 build.bat
-:: 编译为自包含单文件 exe（含全部资源），产物输出到 build\DaenLauncher.exe
+:: 编译为静态链接运行库的单文件 exe（全部资源内嵌），产物输出到 build\DaenLauncher.exe
 ```
 
 或使用命令行：
 
 ```bash
-dotnet publish DaenLauncher/DaenLauncher.csproj -c Release -r win-x64
+cargo build --release
 ```
 
-`clean.bat` 可一键清理 bin / obj / build 等编译产物。
+`clean.bat` 可一键清理 `target`、`build` 等编译产物。
 
 ## 技术栈
 
 | 项目 | 说明 |
 | --- | --- |
-| UI 框架 | WinUI 3（Windows App SDK 2.5.1） |
-| 语言 / 运行时 | C#（.NET 10） |
-| 系统托盘 | H.NotifyIcon.WinUI |
-| 打包方式 | Unpackaged + SelfContained + PublishSingleFile（约 130 MB 单文件） |
+| UI 框架 | GPUI Kit（GPUI + GPUI Component） |
+| 语言 | Rust（edition 2024） |
+| 系统托盘 | Win32 Shell_NotifyIcon + 原生菜单 |
+| 打包方式 | Rust 单文件可执行（资源内嵌，无额外运行时） |
 | 数据存储 | JSON 文件（原子写入 + .bak 备份 + 缓存恢复） |
 | 国际化 | 内嵌 zh-CN / en-US 语言包，支持自定义语言文件 |
 | 单实例 | 命名互斥体 + 事件激活 |

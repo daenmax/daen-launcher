@@ -6,9 +6,8 @@ echo ============================================
 
 cd /d "%~dp0"
 
-echo 清理 bin、obj、build 目录...
-if exist "DaenLauncher\bin" rmdir /s /q "DaenLauncher\bin"
-if exist "DaenLauncher\obj" rmdir /s /q "DaenLauncher\obj"
+echo 清理 target、build 等编译产物...
+if exist "target" rmdir /s /q "target"
 if exist "build" rmdir /s /q "build"
 if exist ".artifacts" rmdir /s /q ".artifacts"
 
