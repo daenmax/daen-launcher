@@ -221,12 +221,10 @@ impl ClipboardWindow {
                 }
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                if event.button == MouseButton::Right {
-                    cx.stop_propagation();
-                    this.menu = Some((event.position, id_ctx.clone(), archived));
-                    cx.notify();
-                }
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                cx.stop_propagation();
+                this.menu = Some((event.position, id_ctx.clone(), archived));
+                cx.notify();
             }))
             .child(content)
             .into_any_element()
@@ -352,19 +350,28 @@ impl Render for ClipboardWindow {
 
         // 右键菜单
         if let Some((pos, id, archived)) = self.menu.clone() {
-            let menu_items: Vec<(String, usize)> = vec![
-                (t("Clipboard.Copy"), 0),
-                (t("Clipboard.Edit"), 1),
-                (
-                    if archived {
-                        t("Clipboard.Unarchive")
-                    } else {
-                        t("Clipboard.Archive")
-                    },
-                    2,
-                ),
-                (t("Clipboard.Delete"), 3),
-            ];
+            let is_text = self
+                .host
+                .clipboard_snapshot()
+                .items
+                .iter()
+                .chain(self.host.clipboard_snapshot().archives.iter())
+                .find(|e| e.id == id)
+                .map(|e| e.kind == ClipboardEntryKind::Text)
+                .unwrap_or(false);
+            let mut menu_items: Vec<(String, usize)> = vec![(t("Clipboard.Copy"), 0)];
+            if is_text {
+                menu_items.push((t("Clipboard.Edit"), 1));
+            }
+            menu_items.push((
+                if archived {
+                    t("Clipboard.Unarchive")
+                } else {
+                    t("Clipboard.Archive")
+                },
+                2,
+            ));
+            menu_items.push((t("Clipboard.Delete"), 3));
             let mut menu = div()
                 .absolute()
                 .left(pos.x)
@@ -378,7 +385,8 @@ impl Render for ClipboardWindow {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .occlude();
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for (label, action) in menu_items {
                 let id = id.clone();
                 menu = menu.child(

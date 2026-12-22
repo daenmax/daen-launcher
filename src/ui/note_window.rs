@@ -28,6 +28,8 @@ pub struct NoteWindow {
     loading: bool,
     splitter_dragging: bool,
     error_dismissed: bool,
+    sync_success: bool,
+    menu: Option<(Point<Pixels>, String)>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -37,11 +39,12 @@ impl NoteWindow {
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Main.Note")));
         let host_for_close = host.clone();
         window.on_window_should_close(cx, move |window, _cx| {
+            // 与 C# 版一致：关闭/隐藏前把未保存修改落盘（本地）或尽力推送一次（云端）
+            host_for_close.note_flush_on_close();
             let exiting = host_for_close.is_exiting();
             if exiting {
                 true
             } else {
-                host_for_close.note_push_cloud();
                 if let Some(h) = crate::platform::hwnd_of(window) {
                     platform::hide_window(h);
                 }
@@ -51,18 +54,19 @@ impl NoteWindow {
         let title_input = ui::new_input(window, cx, &t("Note.TitleLabel"), "");
         let body_input = cx.new(|cx| TextareaState::new(window, cx).placeholder(t("Note.EditorPlaceholder")));
         let focus_handle = cx.focus_handle();
-        let subs = vec![
-            cx.subscribe(&title_input, |this, _, event: &InputEvent, cx| {
+        let subs = {
+            let sub1 = cx.subscribe_in(&title_input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.apply_editor(cx);
+                    this.apply_editor(window, cx);
                 }
-            }),
-            cx.subscribe(&body_input, |this, _, event: &InputEvent, cx| {
+            });
+            let sub2 = cx.subscribe_in(&body_input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.apply_editor_after_body(cx);
+                    this.apply_editor(window, cx);
                 }
-            }),
-        ];
+            });
+            vec![sub1, sub2]
+        };
         let settings = host.settings_snapshot();
         let this = Self {
             host: host.clone(),
@@ -75,6 +79,8 @@ impl NoteWindow {
             loading: false,
             splitter_dragging: false,
             error_dismissed: false,
+            sync_success: false,
+            menu: None,
             focus_handle,
             _subs: subs,
         };
@@ -89,15 +95,25 @@ impl NoteWindow {
                                 ui::apply_theme_and_backdrop(window, cx);
                             }
                             HostEvent::NoteChanged => {
-                                let (data, _, _, _) = this.host.note_view();
+                                this.error_dismissed = false;
+                                let (data, _, cloud_available, _) = this.host.note_view();
+                                let host_dirty = this.host.note_is_dirty();
+                                if cloud_available {
+                                    this.sync_success = false;
+                                }
                                 if let Some(id) = this.selected.clone() {
                                     if !data.notes.iter().any(|n| n.id == id) {
                                         this.selected = None;
                                         this.clear_editor(window, cx);
-                                    } else if !this.dirty {
+                                    } else if !host_dirty {
                                         this.load_selected(window, cx);
                                     }
                                 }
+                                this.dirty = host_dirty;
+                            }
+                            HostEvent::NoteSyncError(_) => {
+                                this.error_dismissed = false;
+                                this.sync_success = false;
                             }
                             _ => {}
                         }
@@ -126,7 +142,7 @@ impl NoteWindow {
         self.title_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.body_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.loading = false;
-        self.dirty = false;
+        self.dirty = self.host.note_is_dirty();
     }
 
     fn load_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -140,18 +156,28 @@ impl NoteWindow {
             self.title_input.update(cx, |s, cx| s.set_value(note.title.clone(), window, cx));
             self.body_input.update(cx, |s, cx| s.set_value(note.text.clone(), window, cx));
             self.loading = false;
-            self.dirty = false;
+            self.dirty = self.host.note_is_dirty();
         }
     }
 
-    fn apply_editor(&mut self, cx: &mut Context<Self>) {
+    /// 标题/正文输入变化：仅并入内存并标记未保存，不自动落盘/推送（与 C# 版一致，
+    /// 点击"保存"时才写本地文件或推送云端）。
+    fn apply_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let title = self.title_input.read(cx).value().to_string();
+        let mut title = self.title_input.read(cx).value().to_string();
+        // 标题最大长度 100（与 C# 版 XAML 的 MaxLength="100" 一致）
+        if title.chars().count() > 100 {
+            title = title.chars().take(100).collect();
+            self.loading = true;
+            self.title_input.update(cx, |s, cx| s.set_value(title.clone(), window, cx));
+            self.loading = false;
+        }
+        let title = title.trim().to_string();
         let body = self.body_input.read(cx).value().to_string();
         let _ = self.host.note_mutate(|data| {
             if let Some(note) = data.notes.iter_mut().find(|n| n.id == id) {
@@ -159,28 +185,44 @@ impl NoteWindow {
                 note.text = body.clone();
             }
         });
-        self.dirty = true;
+        self.dirty = self.host.note_is_dirty();
         cx.notify();
     }
 
-    fn apply_editor_after_body(&mut self, cx: &mut Context<Self>) {
-        self.apply_editor(cx);
-    }
-
-    fn save_now(&mut self, cx: &mut Context<Self>) {
+    /// 手动保存：本地模式写本地文件；云同步模式推送云端。
+    fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             return;
         };
         let title = self.title_input.read(cx).value().trim().to_string();
         let body = self.body_input.read(cx).value().to_string();
+        let (data, _, _, _) = self.host.note_view();
+        let unchanged = data
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.title == title && n.text == body)
+            .unwrap_or(true);
+        if unchanged && !self.host.note_is_dirty() {
+            self.dirty = false;
+            cx.notify();
+            return;
+        }
         let _ = self.host.note_mutate(|data| {
             if let Some(note) = data.notes.iter_mut().find(|n| n.id == id) {
                 note.title = title.clone();
                 note.text = body.clone();
             }
         });
+        if !self.host.note_is_dirty() {
+            self.dirty = false;
+            cx.notify();
+            return;
+        }
         if self.host.settings_snapshot().note_cloud_sync_enabled {
             self.host.note_push_cloud();
+        } else {
+            self.host.note_persist_local();
         }
         self.dirty = false;
         cx.notify();
@@ -198,7 +240,18 @@ impl NoteWindow {
         let _ = self.host.note_mutate(|data| data.notes.push(note.clone()));
         self.selected = Some(id);
         self.load_selected(window, cx);
-        self.dirty = true;
+        self.title_input.update(cx, |s, cx| s.focus(window, cx));
+        self.dirty = self.host.note_is_dirty();
+        cx.notify();
+    }
+
+    fn delete_note(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.host.note_mutate(|data| data.notes.retain(|n| n.id != id));
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+            self.clear_editor(window, cx);
+        }
+        self.dirty = self.host.note_is_dirty();
         cx.notify();
     }
 
@@ -206,15 +259,7 @@ impl NoteWindow {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let _ = self
-            .host
-            .note_mutate(|data| data.notes.retain(|n| n.id != id));
-        if self.host.settings_snapshot().note_cloud_sync_enabled {
-            self.host.note_push_cloud();
-        }
-        self.selected = None;
-        self.clear_editor(window, cx);
-        cx.notify();
+        self.delete_note(&id, window, cx);
     }
 
     fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -223,7 +268,7 @@ impl NoteWindow {
                 note.is_pinned = !note.is_pinned;
             }
         });
-        self.dirty = true;
+        self.dirty = self.host.note_is_dirty();
         cx.notify();
     }
 
@@ -234,22 +279,24 @@ impl NoteWindow {
                 note.color = color.clone();
             }
         });
-        self.dirty = true;
+        self.dirty = self.host.note_is_dirty();
         cx.notify();
     }
 
     fn close_or_hide(&mut self, cx: &mut Context<Self>) {
-        if self.dirty {
-            self.save_now(cx);
-        } else if self.host.settings_snapshot().note_cloud_sync_enabled {
-            self.host.note_push_cloud();
-        }
+        self.host.note_flush_on_close();
+        self.dirty = self.host.note_is_dirty();
         platform::hide_window(self.hwnd);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            self.close_or_hide(cx);
+            if self.menu.is_some() {
+                self.menu = None;
+                cx.notify();
+            } else {
+                self.close_or_hide(cx);
+            }
         }
     }
 }
@@ -303,10 +350,23 @@ impl Render for NoteWindow {
         let mut top_btns = div().flex().flex_row().gap(px(6.));
         if cloud_enabled {
             top_btns = top_btns.child(
-                ui::button("note-sync", t("Note.Sync"), ui::ButtonKind::Secondary, cx)
+                ui::button(
+                    "note-sync",
+                    if self.sync_success { t("Todo.SyncSuccess") } else { t("Note.Sync") },
+                    ui::ButtonKind::Secondary,
+                    cx,
+                )
                     .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.dirty = false;
                         this.host.note_reload_cloud();
+                        this.sync_success = true;
+                        cx.spawn(async move |this, cx| {
+                            smol::Timer::after(std::time::Duration::from_millis(1000)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.sync_success = false;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     })),
             );
@@ -329,7 +389,7 @@ impl Render for NoteWindow {
         for note in &notes {
             let is_sel = self.selected.as_deref() == Some(note.id.as_str());
             let bg = if !note.color.is_empty() {
-                ui::hsla_u32(parse_hex_rgba(TodoColors::hex(&note.color), 0.2))
+                ui::hsla_u32(parse_hex_rgba(TodoColors::hex(&note.color), 0.13))
             } else {
                 colors.secondary.opacity(0.55)
             };
@@ -339,8 +399,7 @@ impl Render for NoteWindow {
                 note.title.clone()
             };
             let id_click = note.id.clone();
-            let id_pin = note.id.clone();
-            let id_del = note.id.clone();
+            let id_right = note.id.clone();
             let pinned = note.is_pinned;
             list = list.child(
                 div()
@@ -358,44 +417,34 @@ impl Render for NoteWindow {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_note(id_click.clone(), window, cx);
                     }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                        this.menu = Some((event.position, id_right.clone()));
+                        cx.notify();
+                    }))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(div().text_size(px(13.)).child(title_text))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(colors.muted_foreground)
-                                    .child(note.created_at.format("%Y/%-m/%-d %H:%M").to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(format!("note-pin-btn-{}", note.id))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.toggle_pin(&id_pin, cx);
-                            }))
-                            .child(if pinned { "📌" } else { "📍" }),
-                    )
-                    .child(
-                        div()
-                            .id(format!("note-del-btn-{}", note.id))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let _ = this.host.note_mutate(|data| data.notes.retain(|n| n.id != id_del));
-                                if this.selected.as_deref() == Some(id_del.as_str()) {
-                                    this.selected = None;
-                                    this.clear_editor(window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child("✕"),
+                        if pinned {
+                            div().flex().flex_row().gap(px(4.)).items_center()
+                                .child(div().text_size(px(11.)).child("📌"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(div().text_size(px(13.)).child(title_text))
+                                        .child(div().text_size(px(10.)).text_color(colors.muted_foreground).child(note.created_at.format("%Y/%-m/%-d %H:%M").to_string())),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(div().text_size(px(13.)).child(title_text))
+                                .child(div().text_size(px(10.)).text_color(colors.muted_foreground).child(note.created_at.format("%Y/%-m/%-d %H:%M").to_string()))
+                                .into_any_element()
+                        },
                     ),
             );
         }
@@ -451,11 +500,7 @@ impl Render for NoteWindow {
                         if self.dirty { ui::ButtonKind::Primary } else { ui::ButtonKind::Secondary },
                         cx,
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.save_now(cx))),
-                )
-                .child(
-                    ui::button("note-delete", t("Note.Delete"), ui::ButtonKind::Ghost, cx)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.delete_selected(window, cx))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_now(window, cx))),
                 );
             editor = editor.child(title_row);
             // 底色选择
@@ -522,7 +567,7 @@ impl Render for NoteWindow {
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_1().text_size(px(11.)).text_color(col).child(tf("Note.SyncFailed", &[err])))
+                        .child(div().flex_1().text_size(px(11.)).text_color(col).child(format!("{}\n{}", t("Note.SyncFailed"), err)))
                         .child(div().id("note-err-close").cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.error_dismissed = true;
                             cx.notify();
@@ -543,6 +588,72 @@ impl Render for NoteWindow {
             .child(splitter)
             .child(editor);
         root = root.child(content);
+        // 右键菜单：置顶/取消置顶 + 删除（与 C# 版笔记卡片一致）
+        if let Some((pos, id)) = self.menu.clone() {
+            let pinned = data.notes.iter().find(|n| n.id == id).map(|n| n.is_pinned).unwrap_or(false);
+            root = root.child(
+                div()
+                    .id("note-menu-backdrop")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w_full()
+                    .h_full()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    })),
+            );
+            let mut menu = div()
+                .absolute()
+                .left(pos.x)
+                .top(pos.y)
+                .min_w(px(140.))
+                .bg(colors.popover)
+                .border_1()
+                .border_color(colors.border)
+                .rounded(px(8.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .occlude();
+            let pin_label = if pinned { t("Note.Unpin") } else { t("Note.Pin") };
+            let id_pin = id.clone();
+            menu = menu.child(
+                div()
+                    .id("note-menu-pin")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.list_hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.menu = None;
+                        this.toggle_pin(&id_pin, cx);
+                    }))
+                    .child(pin_label),
+            );
+            let id_del = id.clone();
+            menu = menu.child(
+                div()
+                    .id("note-menu-delete")
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.list_hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.menu = None;
+                        this.delete_note(&id_del, window, cx);
+                    }))
+                    .child(t("Note.Delete")),
+            );
+            root = root.child(menu);
+        }
         let _ = viewport;
         root
     }

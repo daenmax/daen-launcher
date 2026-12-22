@@ -22,28 +22,28 @@ pub fn current_version() -> (u32, u32, u32, u32) {
 }
 
 pub fn parse_version(input: &str) -> (u32, u32, u32, u32) {
+    // 与 C# 版正则 `(\d+)(?:\.(\d+))?...` 一致：从字符串中第一个数字开始，
+    // 依次读取最多 4 段以 '.' 分隔的数字（因此 "v2.0.0" 也可正常解析）。
     let mut nums = [0u32; 4];
-    let mut count = 0usize;
     let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
+    let Some(mut i) = chars.iter().position(|c| c.is_ascii_digit()) else {
+        return (nums[0], nums[1], nums[2], nums[3]);
+    };
+    let mut count = 0usize;
     while i < chars.len() && count < 4 {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let n: u32 = chars[start..i]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            nums[count] = n;
-            count += 1;
-            if i < chars.len() && chars[i] == '.' {
-                i += 1;
-            }
-        } else {
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
             i += 1;
+        }
+        nums[count] = chars[start..i]
+            .iter()
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        count += 1;
+        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            i += 1;
+        } else {
             break;
         }
     }
@@ -389,6 +389,7 @@ pub fn download_update(
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 81920];
     let mut downloaded: u64 = 0;
+    let mut last_progress: f64 = -1.0;
     loop {
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -396,6 +397,17 @@ pub fn download_update(
         }
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         downloaded += n as u64;
+        if total > 0 {
+            let ratio = downloaded as f64 / total as f64;
+            if last_progress < 0.0 || ratio - last_progress >= 0.01 || downloaded as u64 >= total as u64 {
+                last_progress = ratio;
+                progress(downloaded, total);
+            }
+        } else {
+            progress(downloaded, total);
+        }
+    }
+    if total > 0 {
         progress(downloaded, total);
     }
     drop(file);
@@ -442,10 +454,38 @@ pub fn apply_and_restart(
     kind: &str,
     to_version: &str,
 ) -> Result<(), String> {
+    let exe = crate::platform::current_exe_path();
+    apply_and_restart_to(downloaded, &exe, kind, to_version)
+}
+
+/// 指定目标 exe 的更新替换（便于测试隔离）。
+pub fn apply_and_restart_to(
+    downloaded: &Path,
+    exe: &Path,
+    kind: &str,
+    to_version: &str,
+) -> Result<(), String> {
+    apply_and_restart_with_pid(
+        downloaded,
+        exe,
+        kind,
+        to_version,
+        std::process::id(),
+    )
+}
+
+/// 指定等待进程 PID 的更新替换入口（便于自动化测试使用不存在的 PID，避免等待测试进程退出）。
+pub fn apply_and_restart_with_pid(
+    downloaded: &Path,
+    exe: &Path,
+    kind: &str,
+    to_version: &str,
+    pid: u32,
+) -> Result<(), String> {
     if !downloaded.is_file() {
         return Err("更新文件不存在".into());
     }
-    let exe = crate::platform::current_exe_path();
+    let exe = exe.to_path_buf();
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     // 目录可写检查
     let probe = exe_dir.join(".daen_update_write_test");
@@ -463,11 +503,10 @@ pub fn apply_and_restart(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("apply-update.cmd");
-    let pid = std::process::id();
     let exe_str = exe.to_string_lossy().to_string();
     let downloaded_str = downloaded.to_string_lossy().to_string();
     let script_content = format!(
-        "@echo off\r\nchcp 65001 >nul\r\n:wait\r\ntasklist /nh /fi \"PID eq {pid}\" | find \"{pid}\" >nul\r\nif not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul\r\n  goto wait\r\n)\r\ncopy /y \"{downloaded_str}\" \"{exe_str}\" >nul\r\ndel \"{downloaded_str}\" >nul\r\nstart \"\" \"{exe_str}\"\r\ndel \"%~f0\"\r\n"
+        "@echo off\r\nchcp 65001 >nul\r\n:wait\r\ntasklist /nh /fi \"PID eq {pid}\" | \"%SystemRoot%\\System32\\find.exe\" \"{pid}\" >nul\r\nif not errorlevel 1 (\r\n  ping -n 2 127.0.0.1 >nul\r\n  goto wait\r\n)\r\ncopy /y \"{downloaded_str}\" \"{exe_str}\" >nul\r\ndel \"{downloaded_str}\" >nul\r\nstart \"\" \"{exe_str}\"\r\ndel \"%~f0\"\r\n"
     );
     std::fs::write(&script, script_content).map_err(|e| e.to_string())?;
     use std::os::windows::process::CommandExt;

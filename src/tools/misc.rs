@@ -5,6 +5,8 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use rand::RngCore;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::t;
+
 // ===== 行求和 =====
 
 #[derive(Debug, Clone)]
@@ -229,8 +231,13 @@ pub fn generate_passwords(
     for _ in 0..count {
         let mut s = String::with_capacity(length);
         for _ in 0..length {
-            let idx = (rng.next_u64() % chars.len() as u64) as usize;
-            s.push(chars[idx]);
+            let n = chars.len() as u64;
+            let zone = u64::MAX - (u64::MAX % n);
+            let mut r = rng.next_u64();
+            while r >= zone {
+                r = rng.next_u64();
+            }
+            s.push(chars[(r % n) as usize]);
         }
         out.push(s);
     }
@@ -285,13 +292,13 @@ pub fn timestamp_to_time(input: &str, format_key: &str) -> Result<String, String
     let raw = input.trim();
     let ts: i64 = raw
         .parse()
-        .map_err(|_| "Tools.Ts.ErrNumber".to_string())?;
+        .map_err(|_| t("Tools.Ts.ErrNumber"))?;
     let ms = if ts.to_string().len() <= 10 {
         ts * 1000
     } else {
         ts
     };
-    let utc = DateTime::from_timestamp_millis(ms).ok_or_else(|| "时间戳超出范围".to_string())?;
+    let utc = DateTime::from_timestamp_millis(ms).ok_or_else(|| t("Tools.Ts.ErrRange"))?;
     let local = utc.with_timezone(&Local);
     Ok(format_local_time(local, format_key))
 }
@@ -300,12 +307,18 @@ pub fn timestamp_to_time(input: &str, format_key: &str) -> Result<String, String
 pub fn time_to_timestamp(input: &str, milliseconds: bool) -> Result<String, String> {
     let raw = input.trim();
     let patterns = [
+        "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
         "%Y年%m月%d日 %H:%M:%S",
+        "%Y年%m月%d日 %H:%M",
+        "%Y年%m月%d日",
         "%Y%m%d%H%M%S",
         "%Y-%m-%d",
-        "%H:%M:%S",
+        "%Y/%m/%d",
     ];
     let local = if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         dt.with_timezone(&Local)
@@ -319,21 +332,18 @@ pub fn time_to_timestamp(input: &str, milliseconds: bool) -> Result<String, Stri
                 }
             }
         }
-        if found.is_none()
-            && let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-            && let Some(naive) = date.and_hms_opt(0, 0, 0)
-        {
-            found = Local.from_local_datetime(&naive).earliest();
-        }
-        if found.is_none() && raw.matches(':').count() == 2 {
-            if let Ok(time) = chrono::NaiveTime::parse_from_str(raw, "%H:%M:%S") {
-                let today = Local::now().date_naive();
-                if let Some(dt) = Local.from_local_datetime(&today.and_time(time)).earliest() {
-                    found = Some(dt);
+        if found.is_none() && (raw.contains(':') && !raw.contains('-') && !raw.contains('/')) {
+            let today = Local::now().date_naive();
+            for time_fmt in ["%H:%M:%S", "%H:%M"] {
+                if let Ok(time) = chrono::NaiveTime::parse_from_str(raw, time_fmt) {
+                    if let Some(dt) = Local.from_local_datetime(&today.and_time(time)).earliest() {
+                        found = Some(dt);
+                        break;
+                    }
                 }
             }
         }
-        found.ok_or_else(|| "无法解析时间".to_string())?
+        found.ok_or_else(|| t("Tools.Ts.ErrParse"))?
     };
     if milliseconds {
         Ok(local.timestamp_millis().to_string())

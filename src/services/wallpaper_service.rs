@@ -287,14 +287,16 @@ pub fn apply_wallpaper(settings: &AppSettings) -> Result<WallpaperInfo, String> 
                 }
             }
         }
-        cleanup_stale_cache(&[cache]);
+        // 与 C# 版一致：弹出系统 Toast（hero 大图 + 标题 + 日期 + 描述），再清理旧缓存
         let title = crate::i18n::t("Notification.WallpaperChanged");
-        let message = format!(
-            "{}\n{}",
-            format_date_display(&info.end_date),
-            info.copyright
+        let date_text = format_date_display(&info.end_date);
+        crate::platform::toast::show_wallpaper_changed(
+            &title,
+            &date_text,
+            &info.copyright,
+            &cache,
         );
-        crate::platform::tray::notify(&title, &message);
+        cleanup_stale_cache(&[cache]);
         Ok(info)
     })();
     if let Err(e) = &result {

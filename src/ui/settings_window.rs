@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
@@ -53,6 +54,15 @@ pub struct SettingsWindow {
     note_name: Entity<InputState>,
     note_pwd: Entity<InputState>,
     wallpaper_dir: Entity<InputState>,
+    slider_category_icon: Entity<SliderState>,
+    slider_category_text: Entity<SliderState>,
+    slider_sub_icon: Entity<SliderState>,
+    slider_sub_text: Entity<SliderState>,
+    slider_item_icon: Entity<SliderState>,
+    slider_item_text: Entity<SliderState>,
+    slider_h_spacing: Entity<SliderState>,
+    slider_v_spacing: Entity<SliderState>,
+    slider_cell_chars: Entity<SliderState>,
     sync_status: String,
     recording_hotkey: Option<HotkeyTarget>,
     message: Option<(String, String)>,
@@ -82,15 +92,60 @@ impl SettingsWindow {
         let proxy_host = ui::new_input(window, cx, &t("Settings.Proxy.HostPlaceholder"), &s.proxy_host);
         let proxy_port = ui::new_input(window, cx, &t("Settings.Proxy.PortPlaceholder"), &if s.proxy_port > 0 { s.proxy_port.to_string() } else { String::new() });
         let proxy_user = ui::new_input(window, cx, &t("Settings.Proxy.UsernamePlaceholder"), &s.proxy_username);
-        let proxy_pass = ui::new_input(window, cx, &t("Settings.Proxy.PasswordPlaceholder"), &s.proxy_password);
+        let proxy_pass = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder(t("Settings.Proxy.PasswordPlaceholder"))
+                .masked(true);
+            if !s.proxy_password.is_empty() {
+                let value = s.proxy_password.clone();
+                st.set_value(value, window, cx);
+            }
+            st
+        });
         let custom_title = ui::new_input(window, cx, &host.inner.config.app_name, &s.custom_title);
         let todo_name = ui::new_input(window, cx, &t("Settings.TodoSync.NoteName"), &s.todo_note_name);
-        let todo_pwd = ui::new_input(window, cx, &t("Settings.TodoSync.NotePwd"), &s.todo_note_pwd);
+        let todo_pwd = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder(t("Settings.TodoSync.NotePwd"))
+                .masked(true);
+            if !s.todo_note_pwd.is_empty() {
+                let value = s.todo_note_pwd.clone();
+                st.set_value(value, window, cx);
+            }
+            st
+        });
         let note_name = ui::new_input(window, cx, &t("Settings.NoteSync.NoteName"), &s.note_sync_name);
-        let note_pwd = ui::new_input(window, cx, &t("Settings.NoteSync.NotePwd"), &s.note_sync_pwd);
+        let note_pwd = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder(t("Settings.NoteSync.NotePwd"))
+                .masked(true);
+            if !s.note_sync_pwd.is_empty() {
+                let value = s.note_sync_pwd.clone();
+                st.set_value(value, window, cx);
+            }
+            st
+        });
         let save_dir_display = wallpaper_service::resolve_save_dir(&s).to_string_lossy().to_string();
         let wallpaper_dir = ui::new_input(window, cx, &t("Settings.WallpaperSaveDir.Sub"), &save_dir_display);
         let focus_handle = cx.focus_handle();
+        let mut mk_slider = |min: f32, max: f32, step: f32, value: f32| -> Entity<SliderState> {
+            cx.new(|_| {
+                SliderState::new()
+                    .min(min)
+                    .max(max)
+                    .step(step)
+                    .default_value(value.clamp(min, max))
+            })
+        };
+        let slider_category_icon = mk_slider(0.0, 48.0, 1.0, s.category_icon_size as f32);
+        let slider_category_text = mk_slider(0.0, 28.0, 1.0, s.category_text_size as f32);
+        let slider_sub_icon = mk_slider(0.0, 48.0, 1.0, s.sub_category_icon_size as f32);
+        let slider_sub_text = mk_slider(0.0, 28.0, 1.0, s.sub_category_text_size as f32);
+        let slider_item_icon = mk_slider(0.0, 96.0, 1.0, s.item_icon_size as f32);
+        let slider_item_text = mk_slider(0.0, 28.0, 1.0, s.item_text_size as f32);
+        let slider_h_spacing = mk_slider(0.0, 32.0, 1.0, s.item_horizontal_spacing as f32);
+        let slider_v_spacing = mk_slider(0.0, 32.0, 1.0, s.item_vertical_spacing as f32);
+        let slider_cell_chars = mk_slider(1.0, 30.0, 1.0, s.item_cell_text_chars as f32);
         let mut export_checks = HashMap::new();
         for (key, _) in data_ops::DATA_KEYS {
             export_checks.insert(key.to_string(), key == "config" || key == "launcher");
@@ -116,6 +171,15 @@ impl SettingsWindow {
             note_name,
             note_pwd,
             wallpaper_dir,
+            slider_category_icon,
+            slider_category_text,
+            slider_sub_icon,
+            slider_sub_text,
+            slider_item_icon,
+            slider_item_text,
+            slider_h_spacing,
+            slider_v_spacing,
+            slider_cell_chars,
             sync_status: String::new(),
             recording_hotkey: None,
             message: None,
@@ -144,6 +208,131 @@ impl SettingsWindow {
         ];
         for input in inputs {
             let sub = cx.subscribe(&input, |_this, _, _: &InputEvent, cx| cx.notify());
+            this._subs.push(sub);
+        }
+        // 尺寸/间距滑条
+        {
+            let sub = cx.subscribe_in(&this.slider_category_icon, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.category_icon_size = v as f64;
+                    if v <= 0.0 && st.category_text_size <= 0.0 {
+                        st.category_text_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_category_text.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        {
+            let sub = cx.subscribe_in(&this.slider_category_text, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.category_text_size = v as f64;
+                    if v <= 0.0 && st.category_icon_size <= 0.0 {
+                        st.category_icon_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_category_icon.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        {
+            let sub = cx.subscribe_in(&this.slider_sub_icon, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.sub_category_icon_size = v as f64;
+                    if v <= 0.0 && st.sub_category_text_size <= 0.0 {
+                        st.sub_category_text_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_sub_text.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        {
+            let sub = cx.subscribe_in(&this.slider_sub_text, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.sub_category_text_size = v as f64;
+                    if v <= 0.0 && st.sub_category_icon_size <= 0.0 {
+                        st.sub_category_icon_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_sub_icon.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        {
+            let sub = cx.subscribe_in(&this.slider_item_icon, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.item_icon_size = v as f64;
+                    if v <= 0.0 && st.item_text_size <= 0.0 {
+                        st.item_text_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_item_text.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        {
+            let sub = cx.subscribe_in(&this.slider_item_text, window, |this, _, event: &SliderEvent, window, cx| {
+                let v = slider_event_value(event);
+                let mut other = None;
+                this.host.update_settings(|st| {
+                    st.item_text_size = v as f64;
+                    if v <= 0.0 && st.item_icon_size <= 0.0 {
+                        st.item_icon_size = 12.0;
+                        other = Some(12.0f32);
+                    }
+                });
+                if let Some(val) = other {
+                    this.slider_item_icon.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
+                cx.notify();
+            });
+            this._subs.push(sub);
+        }
+        for (slider, field) in [
+            (this.slider_h_spacing.clone(), 0usize),
+            (this.slider_v_spacing.clone(), 1),
+            (this.slider_cell_chars.clone(), 2),
+        ] {
+            let sub = cx.subscribe_in(&slider, window, move |this, _, event: &SliderEvent, _window, cx| {
+                let v = slider_event_value(event) as f64;
+                this.host.update_settings(|st| match field {
+                    0 => st.item_horizontal_spacing = v,
+                    1 => st.item_vertical_spacing = v,
+                    _ => st.item_cell_text_chars = v,
+                });
+                cx.notify();
+            });
             this._subs.push(sub);
         }
         ui::apply_theme_and_backdrop(window, cx);
@@ -540,7 +729,7 @@ impl SettingsWindow {
                 .child(
                     div().flex().flex_row().gap(px(6.))
                         .child(div().w(px(110.)).child(ui::text_label(t("Settings.Proxy.Password"), 13.0, 0.8, cx)))
-                        .child(div().flex_1().child(Input::new(&self.proxy_pass))),
+                        .child(div().flex_1().child(Input::new(&self.proxy_pass).mask_toggle())),
                 )
             });
         let proxy_actions = div()
@@ -1136,6 +1325,16 @@ impl SettingsWindow {
                 platform::tray::reload();
                 cx.notify();
             })))
+            .child(
+                div().flex().flex_row().items_center().gap(px(6.)).opacity(0.45)
+                    .child("☐")
+                    .child(div().text_size(px(13.)).child(t("Settings.Trigger.DesktopDouble"))),
+            )
+            .child(
+                div().flex().flex_row().items_center().gap(px(6.)).opacity(0.45)
+                    .child("☐")
+                    .child(div().text_size(px(13.)).child(t("Settings.Trigger.TaskbarDouble"))),
+            )
             .child(self.checkbox_el("trig-ctrl".into(), t("Settings.Trigger.CtrlTwice"), s.trigger_ctrl_twice, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                 let v = !this.host.settings_snapshot().trigger_ctrl_twice;
                 this.host.update_settings(|st| st.trigger_ctrl_twice = v);
@@ -1156,25 +1355,21 @@ impl SettingsWindow {
             })))
             .child(self.hotkey_box(&t("Settings.Trigger.Hotkey"), &s.hotkey_text, HotkeyTarget::Main, cx))
             .child(div().text_size(px(12.)).text_color(colors.muted_foreground).child(t("Settings.Trigger.HotkeyHint")));
-        let behavior = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(self.checkbox_el("always-top".into(), t("Common.Enable"), s.always_on_top, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                let v = !this.host.settings_snapshot().always_on_top;
-                this.host.update_settings(|st| st.always_on_top = v);
-                cx.notify();
-            })))
-            .child(self.checkbox_el("lock-size".into(), t("Common.Enable"), s.lock_size, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                let v = !this.host.settings_snapshot().lock_size;
-                this.host.update_settings(|st| st.lock_size = v);
-                cx.notify();
-            })))
-            .child(self.checkbox_el("lock-icons".into(), t("Common.Enable"), s.lock_icons, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                let v = !this.host.settings_snapshot().lock_icons;
-                this.host.update_settings(|st| st.lock_icons = v);
-                cx.notify();
-            })));
+        let behavior_top = self.checkbox_el("always-top".into(), t("Common.Enable"), s.always_on_top, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+            let v = !this.host.settings_snapshot().always_on_top;
+            this.host.update_settings(|st| st.always_on_top = v);
+            cx.notify();
+        }));
+        let behavior_lock_size = self.checkbox_el("lock-size".into(), t("Common.Enable"), s.lock_size, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+            let v = !this.host.settings_snapshot().lock_size;
+            this.host.update_settings(|st| st.lock_size = v);
+            cx.notify();
+        }));
+        let behavior_lock_icons = self.checkbox_el("lock-icons".into(), t("Common.Enable"), s.lock_icons, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+            let v = !this.host.settings_snapshot().lock_icons;
+            this.host.update_settings(|st| st.lock_icons = v);
+            cx.notify();
+        }));
         let show_pos_opts: Vec<(String, bool)> = ShowPosition::ALL
             .iter()
             .map(|p| (t(p.label_key()), s.show_position == *p))
@@ -1276,7 +1471,9 @@ impl SettingsWindow {
                 cx,
             ))
             .child(self.card("Settings.Trigger", "Settings.Trigger.Sub", triggers, cx))
-            .child(self.card("Settings.AlwaysOnTop", "Settings.AlwaysOnTop.Sub", behavior, cx))
+            .child(self.card("Settings.AlwaysOnTop", "Settings.AlwaysOnTop.Sub", behavior_top, cx))
+            .child(self.card("Settings.LockSize", "Settings.LockSize.Sub", behavior_lock_size, cx))
+            .child(self.card("Settings.LockIcons", "Settings.LockIcons.Sub", behavior_lock_icons, cx))
             .child(self.card("Settings.ShowPosition", "Settings.ShowPosition.Sub", show_pos, cx))
             .child(self.card("Settings.Activate", "Settings.Activate.Sub", activate, cx))
             .child(self.card("Settings.AfterLaunch", "Settings.AfterLaunch.Sub", after_launch, cx))
@@ -1286,7 +1483,6 @@ impl SettingsWindow {
     }
 
     fn render_size_settings(&self, s: &AppSettings, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors;
         let row = |label: String, control: AnyElement, cx: &Context<Self>| {
             div()
                 .flex()
@@ -1296,97 +1492,61 @@ impl SettingsWindow {
                 .child(div().w(px(190.)).child(ui::text_label(label, 13.0, 0.85, cx)))
                 .child(control)
         };
+        let with_value = |slider: AnyElement, value: String, cx: &Context<Self>| -> AnyElement {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(slider)
+                .child(div().w(px(40.)).text_size(px(12.)).child(value))
+                .into_any_element()
+        };
         let mut col = div().flex().flex_col().gap(px(6.));
-        let settings_clone = self.host.clone();
         col = col
             .child(row(
                 t("Settings.Size.CategoryIcon"),
-                self.stepper("sz-cat-icon", s.category_icon_size, 0.0, 48.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.category_icon_size = v;
-                        if v <= 0.0 && st.category_text_size <= 0.0 { st.category_text_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_category_icon).w(px(220.)).into_any_element(), format!("{}", s.category_icon_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.CategoryText"),
-                self.stepper("sz-cat-text", s.category_text_size, 0.0, 28.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.category_text_size = v;
-                        if v <= 0.0 && st.category_icon_size <= 0.0 { st.category_icon_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_category_text).w(px(220.)).into_any_element(), format!("{}", s.category_text_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.SubIcon"),
-                self.stepper("sz-sub-icon", s.sub_category_icon_size, 0.0, 48.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.sub_category_icon_size = v;
-                        if v <= 0.0 && st.sub_category_text_size <= 0.0 { st.sub_category_text_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_sub_icon).w(px(220.)).into_any_element(), format!("{}", s.sub_category_icon_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.SubText"),
-                self.stepper("sz-sub-text", s.sub_category_text_size, 0.0, 28.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.sub_category_text_size = v;
-                        if v <= 0.0 && st.sub_category_icon_size <= 0.0 { st.sub_category_icon_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_sub_text).w(px(220.)).into_any_element(), format!("{}", s.sub_category_text_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.ItemIcon"),
-                self.stepper("sz-item-icon", s.item_icon_size, 0.0, 96.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.item_icon_size = v;
-                        if v <= 0.0 && st.item_text_size <= 0.0 { st.item_text_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_item_icon).w(px(220.)).into_any_element(), format!("{}", s.item_icon_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.ItemText"),
-                self.stepper("sz-item-text", s.item_text_size, 0.0, 28.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| {
-                        st.item_text_size = v;
-                        if v <= 0.0 && st.item_icon_size <= 0.0 { st.item_icon_size = 12.0; }
-                    });
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_item_text).w(px(220.)).into_any_element(), format!("{}", s.item_text_size.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.HSpacing"),
-                self.stepper("sz-hsp", s.item_horizontal_spacing, 0.0, 32.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| st.item_horizontal_spacing = v);
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_h_spacing).w(px(220.)).into_any_element(), format!("{}", s.item_horizontal_spacing.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.VSpacing"),
-                self.stepper("sz-vsp", s.item_vertical_spacing, 0.0, 32.0, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| st.item_vertical_spacing = v);
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_v_spacing).w(px(220.)).into_any_element(), format!("{}", s.item_vertical_spacing.round() as i64), cx),
                 cx,
             ))
             .child(row(
                 t("Settings.Size.ItemCellChars"),
-                self.stepper("sz-chars", s.item_cell_text_chars, AppSettings::MIN_ITEM_CELL_TEXT_CHARS, AppSettings::MAX_ITEM_CELL_TEXT_CHARS, 1.0, "", move |this, v, cx| {
-                    this.host.update_settings(|st| st.item_cell_text_chars = v);
-                    cx.notify();
-                }, cx),
+                with_value(Slider::new(&self.slider_cell_chars).w(px(220.)).into_any_element(), format!("{}", s.item_cell_text_chars.round() as i64), cx),
                 cx,
             ))
             .child(row(
@@ -1406,27 +1566,39 @@ impl SettingsWindow {
             ))
             .child(
                 div().flex().flex_row().gap(px(8.)).pt(px(4.)).child(
-                    ui::button("size-restore", t("Common.RestoreDefault"), ui::ButtonKind::Secondary, cx).on_click(cx.listener({
-                        let _host = settings_clone;
-                        move |this, _: &ClickEvent, _w, cx| {
-                            this.host.update_settings(|st| {
-                                st.category_icon_size = 20.0;
-                                st.category_text_size = 14.0;
-                                st.sub_category_icon_size = 18.0;
-                                st.sub_category_text_size = 14.0;
-                                st.item_icon_size = AppSettings::DEFAULT_ITEM_ICON_SIZE;
-                                st.item_text_size = AppSettings::DEFAULT_ITEM_TEXT_SIZE;
-                                st.item_cell_text_chars = AppSettings::DEFAULT_ITEM_CELL_TEXT_CHARS;
-                                st.item_text_max_lines = 1;
-                                st.item_horizontal_spacing = AppSettings::DEFAULT_ITEM_HORIZONTAL_SPACING;
-                                st.item_vertical_spacing = AppSettings::DEFAULT_ITEM_VERTICAL_SPACING;
-                            });
-                            cx.notify();
+                    ui::button("size-restore", t("Common.RestoreDefault"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        let (cat_icon, cat_text, sub_icon, sub_text, item_icon, item_text, chars, hsp, vsp) =
+                            (20.0f64, 14.0f64, 18.0f64, 14.0f64, 32.0f64, 14.0f64, 6.0f64, 12.0f64, 8.0f64);
+                        this.host.update_settings(|st| {
+                            st.category_icon_size = cat_icon;
+                            st.category_text_size = cat_text;
+                            st.sub_category_icon_size = sub_icon;
+                            st.sub_category_text_size = sub_text;
+                            st.item_icon_size = item_icon;
+                            st.item_text_size = item_text;
+                            st.item_cell_text_chars = chars;
+                            st.item_text_max_lines = 1;
+                            st.item_horizontal_spacing = hsp;
+                            st.item_vertical_spacing = vsp;
+                        });
+                        let sliders = [
+                            (&this.slider_category_icon, cat_icon),
+                            (&this.slider_category_text, cat_text),
+                            (&this.slider_sub_icon, sub_icon),
+                            (&this.slider_sub_text, sub_text),
+                            (&this.slider_item_icon, item_icon),
+                            (&this.slider_item_text, item_text),
+                            (&this.slider_cell_chars, chars),
+                            (&this.slider_h_spacing, hsp),
+                            (&this.slider_v_spacing, vsp),
+                        ];
+                        for (slider, value) in sliders {
+                            slider.update(cx, |state, cx| state.set_value(value as f32, window, cx));
                         }
+                        cx.notify();
                     })),
                 ),
             );
-        let _ = colors;
         col.into_any_element()
     }
 
@@ -1479,7 +1651,7 @@ impl SettingsWindow {
                 .child(div().flex_1().child(Input::new(name))))
             .child(div().flex().flex_row().items_center().gap(px(8.))
                 .child(div().w(px(110.)).child(ui::text_label(t(pwd_key), 13.0, 0.85, cx)))
-                .child(div().flex_1().child(Input::new(pwd))))
+                .child(div().flex_1().child(Input::new(pwd).mask_toggle())))
             .child(
                 div().flex().flex_row().gap(px(8.)).child(
                     ui::button(
@@ -1501,16 +1673,14 @@ impl SettingsWindow {
                         if name_val.is_empty() || pwd_val.is_empty() {
                             return;
                         }
-                        let settings = this.host.settings_snapshot();
-                        let duplicate = if is_todo {
-                            settings.note_sync_name.trim().eq_ignore_ascii_case(&name_val)
-                        } else {
-                            settings.todo_note_name.trim().eq_ignore_ascii_case(&name_val)
-                        };
-                        if duplicate {
-                            this.sync_status = t("Settings.NoteSync.NameDuplicate");
-                            cx.notify();
-                            return;
+                        // 与 C# 版一致：随手记先查重再弹警告；待办先弹警告、确认后再查重
+                        if !is_todo {
+                            let settings = this.host.settings_snapshot();
+                            if settings.todo_note_name.trim().eq_ignore_ascii_case(&name_val) {
+                                this.sync_status = t("Settings.NoteSync.NameDuplicate");
+                                cx.notify();
+                                return;
+                            }
                         }
                         let warning_title = if is_todo {
                             t("Settings.TodoSync.WarningTitle")
@@ -1839,6 +2009,7 @@ impl SettingsWindow {
             })),
             cx,
         );
+        let save_enabled = s.wallpaper_save_local;
         let save_card = self.card(
             "Settings.WallpaperSaveLocal",
             "Settings.WallpaperSaveLocal.Sub",
@@ -1849,19 +2020,26 @@ impl SettingsWindow {
                     cx.notify();
                 })))
                 .child(
-                    div().flex().flex_row().items_center().gap(px(6.))
-                        .child(div().flex_1().child(Input::new(&self.wallpaper_dir)))
-                        .child(ui::button("wp-dir-browse", t("Settings.WallpaperSaveDir.Browse"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    div().flex().flex_row().items_center().gap(px(6.)).opacity(if save_enabled { 1.0 } else { 0.45 })
+                        .child(div().flex_1().child(Input::new(&self.wallpaper_dir).disabled(!save_enabled)))
+                        .child(ui::button("wp-dir-browse", t("Settings.WallpaperSaveDir.Browse"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if !this.host.settings_snapshot().wallpaper_save_local {
+                                return;
+                            }
                             let start = this.wallpaper_dir.read(cx).value().to_string();
                             if let Some(dir) = platform::pick_folder(Some(&start)) {
                                 this.wallpaper_dir.update(cx, |st, cx| st.set_value(dir.clone(), window, cx));
+                                this.host.update_settings(|st| st.wallpaper_save_dir = dir.clone());
                             }
                             cx.notify();
                         })))
-                        .child(ui::button("wp-dir-apply", t("Dialog.Ok"), ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        .child(ui::button("wp-dir-apply", t("Dialog.Ok"), ui::ButtonKind::Primary, cx).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if !this.host.settings_snapshot().wallpaper_save_local {
+                                return;
+                            }
                             let value = this.wallpaper_dir.read(cx).value().trim().to_string();
                             let default_path = wallpaper_service::resolve_save_dir(&AppSettings::default()).to_string_lossy().to_string();
-                            let stored = if value.is_empty() || value.eq_ignore_ascii_case(&default_path) { String::new() } else { value };
+                            let stored = if value.is_empty() { String::new() } else if value.eq_ignore_ascii_case(&default_path) { default_path.clone() } else { value };
                             this.host.update_settings(|st| st.wallpaper_save_dir = stored);
                             cx.notify();
                         }))),
@@ -1919,6 +2097,9 @@ impl SettingsWindow {
         let latest = update.latest.clone();
         if update.checking {
             update_col = update_col.child(div().text_size(px(12.)).text_color(colors.muted_foreground).child(t("About.Update.Checking")));
+        }
+        if !update.checking && update.error.is_none() && !update.releases.is_empty() && latest.is_none() {
+            update_col = update_col.child(div().text_size(px(12.)).text_color(colors.muted_foreground).child(t("About.Update.Latest")));
         }
         if let Some(err) = &update.error {
             update_col = update_col.child(div().text_size(px(12.)).text_color(ui::hsla_u32(0xff6b6bff)).child(format!("{}: {}", t("About.Update.Failed"), err)));
@@ -2017,6 +2198,16 @@ fn align_from_idx(idx: usize) -> ItemHorizontalAlignment {
         0 => ItemHorizontalAlignment::Left,
         1 => ItemHorizontalAlignment::Center,
         _ => ItemHorizontalAlignment::Right,
+    }
+}
+
+fn slider_event_value(event: &SliderEvent) -> f32 {
+    let value = match event {
+        SliderEvent::Change(value) | SliderEvent::Release(value) => value,
+    };
+    match value {
+        SliderValue::Single(v) => *v,
+        SliderValue::Range(_, end) => *end,
     }
 }
 
@@ -2258,6 +2449,14 @@ impl Render for SettingsWindow {
                                             }
                                             ConfirmKind::ImportData => {}
                                             ConfirmKind::EnableCloud(is_todo, name_val, pwd_val) => {
+                                                if is_todo {
+                                                    let settings = this.host.settings_snapshot();
+                                                    if settings.note_sync_name.trim().eq_ignore_ascii_case(&name_val) {
+                                                        this.sync_status = t("Settings.NoteSync.NameDuplicate");
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
                                                 let host = this.host.clone();
                                                 let _ = &host;
                                                 cx.spawn_in(window, async move |this, cx| {

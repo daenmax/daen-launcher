@@ -90,6 +90,8 @@ pub struct NoteStateData {
     pub client: webnote::WebNoteClient,
     pub cloud_available: bool,
     pub sync_error: Option<String>,
+    /// 是否有尚未保存的修改（关闭/隐藏时用于决定是否落盘或推送云端）
+    pub dirty: bool,
 }
 
 pub struct UpdateView {
@@ -190,6 +192,7 @@ fn default_note_state() -> NoteStateData {
         client: webnote::WebNoteClient::new(),
         cloud_available: false,
         sync_error: None,
+        dirty: false,
     }
 }
 
@@ -588,7 +591,9 @@ impl Host {
                 }
             }
         }
+        let snapshot = guard.clone();
         drop(guard);
+        store::save_json(&launcher_path(), &snapshot);
         self.clear_icon_cache();
         self.emit(HostEvent::LauncherChanged);
         (total, missing)
@@ -664,6 +669,7 @@ impl Host {
         crate::services::icon_service::delete_item_icon_cache(&item.id);
         crate::services::icon_service::clear_failed_favicon(&item.path);
         let png = crate::services::icon_service::load_item_icon_png(&item);
+        let success = png.is_some();
         if let Ok(mut cache) = self.inner.icon_cache.lock() {
             let key = Self::icon_key(&item);
             if let Some(bytes) = png {
@@ -673,7 +679,7 @@ impl Host {
             }
         }
         self.emit(HostEvent::IconCacheUpdated);
-        true
+        success
     }
 
     pub fn set_item_icon_cache(&self, item: &LauncherItem, png: Option<Vec<u8>>) {
@@ -971,37 +977,59 @@ impl Host {
         client
     }
 
-    /// 修改随手记数据（内存）；本地模式立即落盘，云模式需调用 note_push_cloud。
+    /// 修改随手记内存数据（不自动落盘/推送，须由"保存"按钮或关闭窗口时提交）。
     pub fn note_mutate(&self, f: impl FnOnce(&mut NoteData)) -> Result<(), String> {
         let settings = self.settings_snapshot();
-        if settings.note_cloud_sync_enabled {
+        {
             let mut state = self
                 .inner
                 .notes
                 .lock()
                 .map_err(|_| "state locked".to_string())?;
-            if !state.cloud_available {
-                return Err(i18n::t("Note.SyncFailed"));
-            }
-            let data = state.cloud.get_or_insert_with(NoteData::new);
-            f(data);
-            data.ensure_version();
-            drop(state);
-            self.emit(HostEvent::NoteChanged);
-            Ok(())
-        } else {
-            {
-                let mut state = self
-                    .inner
-                    .notes
-                    .lock()
-                    .map_err(|_| "state locked".to_string())?;
+            if settings.note_cloud_sync_enabled {
+                if !state.cloud_available {
+                    return Err(i18n::t("Note.SyncFailed"));
+                }
+                let data = state.cloud.get_or_insert_with(NoteData::new);
+                f(data);
+                data.ensure_version();
+            } else {
                 f(&mut state.local);
                 state.local.ensure_version();
-                store::save_json(&notes_path(), &state.local);
             }
-            self.emit(HostEvent::NoteChanged);
-            Ok(())
+            state.dirty = true;
+        }
+        self.emit(HostEvent::NoteChanged);
+        Ok(())
+    }
+
+    /// 随手记是否有未保存修改。
+    pub fn note_is_dirty(&self) -> bool {
+        self.inner.notes.lock().map(|s| s.dirty).unwrap_or(false)
+    }
+
+    /// 本地模式保存随手记到磁盘，并清除未保存标记。
+    pub fn note_persist_local(&self) {
+        let local = match self.inner.notes.lock() {
+            Ok(mut state) => {
+                state.local.ensure_version();
+                state.dirty = false;
+                state.local.clone()
+            }
+            Err(_) => return,
+        };
+        store::save_json(&notes_path(), &local);
+    }
+
+    /// 窗口关闭/隐藏时：有未保存修改才落盘或推送云端。
+    pub fn note_flush_on_close(&self) {
+        if !self.note_is_dirty() {
+            return;
+        }
+        if self.settings_snapshot().note_cloud_sync_enabled {
+            self.note_push_cloud();
+        } else {
+            self.note_persist_local();
         }
     }
 
@@ -1031,6 +1059,7 @@ impl Host {
                         state.client = client;
                         state.cloud_available = true;
                         state.sync_error = None;
+                        state.dirty = false;
                     }
                     host.emit(HostEvent::NoteChanged);
                 }
@@ -1065,6 +1094,7 @@ impl Host {
                         state.foreign = foreign;
                         state.cloud_available = true;
                         state.sync_error = None;
+                        state.dirty = false;
                     }
                     host.emit(HostEvent::NoteChanged);
                 }
@@ -1096,6 +1126,7 @@ impl Host {
             state.sync_error = None;
             state.cloud = None;
             state.foreign.clear();
+            state.dirty = false;
         }
         self.note_reload_cloud();
     }
@@ -1107,6 +1138,7 @@ impl Host {
             state.sync_error = None;
             state.cloud = None;
             state.foreign.clear();
+            state.dirty = false;
         }
         self.emit(HostEvent::NoteChanged);
     }
@@ -1118,6 +1150,7 @@ impl Host {
             state.local = local;
             state.cloud_available = false;
             state.sync_error = None;
+            state.dirty = false;
         }
         self.emit(HostEvent::NoteChanged);
     }

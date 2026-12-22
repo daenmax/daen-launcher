@@ -699,7 +699,7 @@
   "Tools.Qr.Generated": "Generated from {0} character(s). Scan it with your phone to verify",
   "Tools.Qr.Saved": "Saved to: {0}",
   "Tools.Qr.ErrEmpty": "Enter the content to encode",
-  "Tools.Qr.ErrTooLong": "Content is too long for a QR code (about 2900 bytes). Shorten it or lower the error correction level",
+  "Tools.Qr.ErrTooLong": "Content is too long for a QR code (~2900 bytes). Shorten it or lower the error correction level",
   "Tools.Qr.ErrSaveFailedWith": "Save failed: {0}",
   "Settings.Update": "App updates",
   "Settings.Update.Sub": "Check for updates at startup, optionally download and install automatically",
@@ -747,5 +747,18 @@
   "About.Update.DirNotWritable": "The app folder is not writable, so it cannot update automatically. Please download the new version manually",
   "About.Update.BackgroundDownloading": "Downloading update {0} in the background… {1}%",
   "About.Update.BackgroundDownloadingUnknown": "Downloading update {0} in the background…",
-  "Tools.Qr.ErrTooLong": "Content is too long for a QR code (~2900 bytes). Shorten it or lower the error correction level"
+  "Tools.FileNames.PickFiles": "Pick files",
+  "Tools.FileNames.PickFolder": "Pick folder",
+  "Tools.Enc.ErrBase64": "Base64 decoding failed",
+  "Tools.Enc.ErrHexLength": "Hex string length must be even",
+  "Tools.Enc.ErrHex": "Invalid Hex format",
+  "Tools.Enc.ErrKeyInvalid": "Invalid key",
+  "Tools.Enc.ErrIvLength": "IV length must be 16 bytes",
+  "Tools.Enc.ErrNoPaddingSize": "With NoPadding the data length must be a multiple of 16",
+  "Tools.Enc.ErrCipherLength": "Ciphertext length is not a multiple of 16",
+  "Tools.Enc.ErrPadding": "Invalid padding data",
+  "Tools.Enc.ErrGcmShort": "GCM ciphertext is too short",
+  "Tools.Enc.ErrGcmTag": "GCM verification failed: ciphertext, key or IV is incorrect",
+  "Tools.Ts.ErrRange": "Timestamp out of range",
+  "Tools.Ts.ErrParse": "Unable to parse time"
 }

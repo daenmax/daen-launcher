@@ -1,5 +1,44 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-23 第六十八轮：对照 C# 全量补齐 + 实机验证，版本 2.0.0）
+
+### 本轮改动（按 `archive/csharp` 行为逐项对齐）
+- **主窗口**：修正所有右键菜单的按键过滤（原误用 `MouseButton::Left` 导致右键事件进不来），并在嵌套菜单面板阻止鼠标事件冒泡到遮罩；面板空白区域统一由宿主容器兜底弹出「添加项目 ▸ / 刷新项目」；「添加项目」改为子菜单（7 种类型）；网址/协议弹窗实现路径合法自动回填主机名、名称手动编辑标记、保存按钮禁用态；图标选择器实际渲染 `data/icon/group_*` 分组 PNG 图标；单个刷新图标失败返回 `false`；刷新项目检测结果写入 launcher.json。
+- **设置页**：切换为真实 `SliderState`/`Slider` 滑条（分类/子分类/项目图标与文字、水平/垂直间距、格字符数，含双向 0 联动与恢复默认）；AlwaysOnTop / LockSize / LockIcons 拆成独立卡片；补充禁用的 DesktopDouble/TaskbarDouble 预留触发器；代理/云同步密码改为 masked + `mask_toggle()`；壁纸保存目录在未启用保存时禁用、浏览后立即写入设置；关于页无新版本时显示「已是最新版本」；同步启用顺序对齐（待办先警告后查重，随手记先查重后警告）。
+- **随手记**：编辑只改内存并标记 dirty，不再每次按键落盘/推送；「保存」才写本地或推送云端；关闭/隐藏时仅 dirty 才落盘/尽力推送（Host 新增 `note_is_dirty`/`note_persist_local`/`note_flush_on_close`）；标题 100 字符限制；笔记卡片改为右键菜单（置顶/取消置顶/删除），移除卡片与编辑区多余按钮；同步按钮 1 秒「成功」反馈；底色透明度对齐 C#。
+- **待办**：颜色筛选仅保留 8 色（去掉多出的「无」筛选项，新建/编辑仍保留无色可选）；同步按钮增加 1 秒「成功」反馈与错误状态清理。
+- **常用工具**：WiFi 列表改为右键菜单（查看密码和二维码 / 复制密码），空列表显示错误文本，菜单阻止冒泡；时间戳解析支持不补零、斜杠日期、无秒、仅时间等 C# `DateTime.Parse` 可接受格式；加解密全部错误改为 i18n 键（Base64/Hex/密钥长度/IV/填充/GCM 等），时间戳错误也走 i18n；MD5 实时计算、ColorPicker SV/Hue、QR 复制、文件名选择按钮等上轮修复保留。
+- **壁纸**：新增 `src/platform/toast.rs`，按 C# `ToastService` 注册 AUMID（注册表 + 开始菜单带 AUMID 属性快捷方式）并发送 `ToastGeneric` hero 大图通知；替换原托盘气泡。
+- **应用更新**：`parse_version` 改为从首个数字开始解析（支持 `v2.0.0`、前缀等，与 C# 正则一致）；新增 `apply_and_restart_with_pid` 便于自动化验证替换脚本；批处理使用 `%SystemRoot%\System32\find.exe` 避免被 Git Bash 的 find 遮蔽。
+- **验证基础设施**：新增 `src/services/verification.rs`（`#[cfg(test)]`），7 个实机测试标记 `#[ignore]`，默认 `cargo test` 不触发网络/桌面/剪贴板操作。
+
+### 验证证据（本轮实际执行）
+- `cargo test`：5 个本地单测通过（含新增本地辅助/错误 i18n 测试），7 个实机测试默认 ignored。
+- `cargo test parity_cloud_sync_roundtrip -- --ignored`：真实 webnote.cc 创建/保存/拉取待办与随手记通过；待办中文/颜色/备注一致；随手记两条、foreign 条目保留、修改后二次保存自动刷新 token 通过。
+- `cargo test parity_update_check_and_replace -- --ignored`：GitHub Releases 列表（1.7.2…1.0.0）获取成功；真实下载 136,237,301 字节 release 文件并校验 MZ；编译无窗口假 exe 执行替换脚本，目标文件替换、下载文件删除、脚本自删、重启启动 marker 均通过。
+- `cargo test parity_wallpaper_apply -- --ignored`：真实获取/下载/应用 20261223 1080P 壁纸，校验缓存文件、注册表 Wallpaper、record.json、本地保存副本与 Toast 调用（无 crash.log 错误）；测试结束已恢复原壁纸 `D:\Program Files\DaenLauncher\data\wallpaper\cache\20261222_4K.jpg` 与原样式注册表值。
+- `cargo test parity_wifi_profiles_and_qr -- --ignored`：读取本机 25 个 WiFi 配置，含 `lingchuang-5g`/`3115`；密码/认证解析与 `WIFI:T:...;S:...;P:...;H:false;;` 二维码载荷及 PNG 生成通过。
+- `cargo test parity_time_sync_fetch -- --ignored`：淘宝/苏宁/百度 HTTP 时间与 `ntp.ntsc.ac.cn` NTP 均成功（与本地钟偏差约 4 秒）；不补零时间戳解析通过。
+- `cargo test parity_clipboard_and_data_ops -- --ignored`：系统剪贴板文本/DIB 图片/HDROP 文件捕获通过；Host 去重、编辑、归档/取消归档、删除、复制抑制序列号通过；zip 导出、analyze、导入自动备份与删除通过。
+- `cargo test parity_note_todo_state_flow -- --ignored`：随手记内存修改不自动落盘、手动保存才落盘、dirty 关闭 flush；待办本地修改落盘通过。
+- UI 实机（截图验证）：debug 与 release 均可启动；主面板空白右键出现「添加项目 ▸ / 刷新项目」，展开子菜单并打开网址弹窗，输入 `example.com` 自动回填名称、保存按钮由灰变亮；设置页启动器页渲染真实滑条与数值；验证后已清理 `build/data` 并恢复 Toast 注册表 IconUri。
+
+### 当前进度
+- C# 行为对照补齐与本轮验证已完成，`build/DaenLauncher.exe` 已用 `build.bat` 静态 CRT 重新构建（约 33.9MB）。
+- 本地 `main` 分支待提交（版本保持 2.0.0；`archive/csharp` 不动）。
+
+### 已知限制 / 待办事项
+- 时间同步的「应用系统时间」路径仍需要管理员 UAC 交互：当前环境非管理员，本轮实际验证了 NTP/HTTP 取时、错误本地化与命令构造，未在自动化中点击 UAC 修改系统时钟；建议人工在管理员环境下点一次「同步本地时间」确认。
+- 仍有历史编译告警（未使用函数/导入等），不影响构建运行，可后续清理。
+- 真实更新检查/下载使用默认 GitHub 代理渠道，136MB 下载约 5 分钟，属于网络环境差异。
+
+### 关键决策 / 踩坑（本轮）
+- 右键菜单事件必须传 `MouseButton::Right`，且遮罩 `on_mouse_down` 会与子面板冒泡冲突：菜单面板需 `stop_propagation()`，否则点击菜单项会在 mouse down 阶段先关闭菜单。
+- 背景面板右键在 Tab 空状态下 `flex_1` 容器不一定铺满滚动区：改在右面板宿主容器兜底处理右键，子项/卡片自身右键 stop_propagation 避免重复。
+- 测试 `parse_version` 发现 `v` 前缀解析失败（原逐字符遇非数字直接 break），已按 C# 正则为「从首个数字起最多 4 段点分」重写。
+- Toast 需要 AUMID 注册（注册表 + 快捷方式）；测试会顺带写注册表，验证后已恢复 IconUri 为已安装路径。
+- 更新替换测试用不存在的 PID 让脚本立即执行，避免等待测试进程退出导致死锁。
+
 ## 最新变更（2026-12-22 v2.0.0：Rust + GPUI Kit 全量重构）
 
 ### 项目理解

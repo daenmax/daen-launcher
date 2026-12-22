@@ -67,12 +67,9 @@ fn query_ntp(host: &str) -> Option<DateTime<Utc>> {
                 continue;
             }
             let utc_secs = seconds as i64 - 2_208_988_800;
-            let fraction_nanos =
-                ((u32::from_be_bytes([buf[44], buf[45], buf[46], buf[47]]) as u64) * 1_000_000_000)
-                    >> 32;
-            let base = DateTime::<Utc>::from_timestamp(utc_secs, fraction_nanos as u32)?;
-            let delta = receive_time.signed_duration_since(send_time);
-            return Some(base + delta / 2);
+            let base = DateTime::<Utc>::from_timestamp(utc_secs, 0)?;
+            let delta = receive_time.signed_duration_since(send_time) / 2;
+            return Some(base + delta);
         }
     }
     None
@@ -134,7 +131,7 @@ pub fn apply_system_time(utc: DateTime<Utc>) -> Result<(), String> {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
-            System::Threading::{INFINITE, WaitForSingleObject},
+            System::Threading::WaitForSingleObject,
             UI::{Shell::{SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, ShellExecuteExW}, WindowsAndMessaging::SW_HIDE},
         },
         core::{HSTRING, PCWSTR},
@@ -159,10 +156,16 @@ pub fn apply_system_time(utc: DateTime<Utc>) -> Result<(), String> {
     };
     let launched = unsafe { ShellExecuteExW(&mut info) };
     if launched.is_err() || info.hProcess.is_invalid() {
+        if let Err(e) = &launched {
+            let code = e.code().0;
+            if (code & 0xFFFF) == 1223 {
+                return Err(crate::i18n::t("Tools.Time.ErrUserCancelled"));
+            }
+        }
         let err = launched.err().map(|e| e.to_string()).unwrap_or_default();
         return Err(format!("{}: {}", crate::i18n::t("Tools.Time.ErrStartFailed"), err));
     }
-    let wait = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+    let wait = unsafe { WaitForSingleObject(info.hProcess, 60_000) };
     let _ = unsafe { CloseHandle(info.hProcess) };
     if wait.0 != 0 {
         return Err(crate::i18n::t("Tools.Time.ErrSetFailed"));

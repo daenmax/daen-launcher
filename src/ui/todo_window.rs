@@ -45,7 +45,9 @@ pub struct TodoWindow {
     color_filter: String,
     quick_input: Entity<InputState>,
     dialog: Option<TodoDialog>,
+    menu: Option<(Point<Pixels>, String, bool)>,
     error_dismissed: bool,
+    sync_success: bool,
     pending_clear_quick: bool,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
@@ -71,7 +73,9 @@ impl TodoWindow {
             color_filter: String::new(),
             quick_input,
             dialog: None,
+            menu: None,
             error_dismissed: false,
+            sync_success: false,
             pending_clear_quick: false,
             focus_handle,
             _subs: subs,
@@ -88,6 +92,10 @@ impl TodoWindow {
                             }
                             HostEvent::TodoChanged => {
                                 this.error_dismissed = false;
+                            }
+                            HostEvent::TodoSyncError(_) => {
+                                this.error_dismissed = false;
+                                this.sync_success = false;
                             }
                             _ => {}
                         }
@@ -119,8 +127,7 @@ impl TodoWindow {
         let color = self.color_filter.clone();
         let host = self.host.clone();
         let _ = host.todo_mutate(|data| {
-            data.items.insert(
-                0,
+            data.items.push(
                 TodoItem {
                     text: text.clone(),
                     color: color.clone(),
@@ -188,8 +195,7 @@ impl TodoWindow {
             });
         } else if !text.is_empty() {
             let _ = self.host.todo_mutate(|data| {
-                data.items.insert(
-                    0,
+                data.items.push(
                     TodoItem {
                         text: text.clone(),
                         notes: notes.clone(),
@@ -243,7 +249,10 @@ impl TodoWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            if self.dialog.is_some() {
+            if self.menu.is_some() {
+                self.menu = None;
+                cx.notify();
+            } else if self.dialog.is_some() {
                 self.dialog = None;
                 cx.notify();
             } else {
@@ -259,7 +268,7 @@ impl TodoWindow {
         };
         let is_edit = dialog.edit_id.is_some();
         let mut color_row = div().flex().flex_row().flex_wrap().gap(px(4.));
-        for marker in std::iter::once(TodoColors::NONE).chain(TodoColors::ALL) {
+        for marker in TodoColors::ALL {
             let selected = dialog.color == marker;
             let marker_s = marker.to_string();
             let bg = if marker.is_empty() {
@@ -411,7 +420,7 @@ impl Render for TodoWindow {
                         .p(px(6.))
                         .rounded(px(6.))
                         .bg(ui::hsla_u32(0x7a1f1f99))
-                        .child(div().flex_1().text_size(px(12.)).child(tf("Todo.SyncFailed", &[err])))
+                        .child(div().flex_1().text_size(px(12.)).child(format!("{}\n{}", t("Todo.SyncFailed"), err)))
                         .child(div().id("todo-err-close").cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.error_dismissed = true;
                             cx.notify();
@@ -448,7 +457,7 @@ impl Render for TodoWindow {
         body = body.child(tabs);
         // 颜色筛选
         let mut color_row = div().flex().flex_row().gap(px(3.));
-        for marker in std::iter::once(TodoColors::NONE).chain(TodoColors::ALL) {
+        for marker in TodoColors::ALL {
             let selected = self.color_filter == marker;
             let marker_s = marker.to_string();
             let bg = if marker.is_empty() {
@@ -538,6 +547,7 @@ impl Render for TodoWindow {
                     div()
                         .text_size(px(14.))
                         .text_color(text_color)
+                        .when(completed, |d| d.line_through())
                         .child(item.text.clone()),
                 );
             if let Some((due_label, due_color)) = due_text {
@@ -564,6 +574,17 @@ impl Render for TodoWindow {
                 .bg(bg)
                 .border_1()
                 .border_color(colors.border.opacity(0.5))
+                .on_mouse_down(MouseButton::Right, cx.listener({
+                    let id = id.clone();
+                    let important = item.is_important;
+                    move |this, event: &MouseDownEvent, _w, cx| {
+                        if event.button == MouseButton::Right {
+                            cx.stop_propagation();
+                            this.menu = Some((event.position, id.clone(), important));
+                            cx.notify();
+                        }
+                    }
+                }))
                 .child(
                     div()
                         .id(format!("todo-check-{}", item.id))
@@ -655,7 +676,9 @@ impl Render for TodoWindow {
                     .child(tf("Todo.ItemsCount", &[&data.items.len().to_string()])),
             );
         if cloud_enabled {
-            let status = if !cloud_available && sync_error.is_some() {
+            let status = if self.sync_success {
+                t("Todo.SyncSuccess")
+            } else if !cloud_available && sync_error.is_some() {
                 t("Todo.SyncFailed")
             } else {
                 t("Todo.SyncRefresh")
@@ -663,6 +686,15 @@ impl Render for TodoWindow {
             footer = footer.child(
                 ui::button("todo-sync", status, ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                     this.host.todo_reload_cloud();
+                    this.sync_success = true;
+                    cx.spawn(async move |this, cx| {
+                        smol::Timer::after(std::time::Duration::from_millis(1000)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.sync_success = false;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                     cx.notify();
                 })),
             );
@@ -679,6 +711,69 @@ impl Render for TodoWindow {
         body = body.child(footer);
         root = root.child(body);
 
+        if let Some((pos, id, important)) = self.menu.clone() {
+            let mut menu = div()
+                .absolute()
+                .left(pos.x)
+                .top(pos.y)
+                .min_w(px(150.))
+                .bg(colors.popover)
+                .border_1()
+                .border_color(colors.border)
+                .rounded(px(8.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            let entries = vec![
+                (t("Todo.Edit"), 0usize),
+                (if important { t("Todo.Unimportant") } else { t("Todo.Important") }, 1),
+                (t("Todo.Delete"), 2),
+            ];
+            for (label, act) in entries {
+                let id = id.clone();
+                menu = menu.child(
+                    div()
+                        .id(format!("todo-menu-{}-{}", act, id))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.list_hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.menu = None;
+                            match act {
+                                0 => {
+                                    let (data, _, _, _) = this.host.todo_view();
+                                    if let Some(item) = data.items.iter().find(|i| i.id == id).cloned() {
+                                        this.open_dialog(Some(&item), window, cx);
+                                    }
+                                }
+                                1 => this.toggle_important(&id, cx),
+                                _ => this.delete_item(&id, cx),
+                            }
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            root = root.child(
+                div()
+                    .id("todo-menu-backdrop")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    .child(menu),
+            );
+        }
         if self.dialog.is_some() {
             let panel = self.render_dialog(cx);
             root = root.child(

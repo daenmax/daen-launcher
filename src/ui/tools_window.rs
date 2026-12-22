@@ -1,8 +1,10 @@
 //! 常用工具窗口：加解密、文本处理、格式化、其他常用。
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -92,6 +94,7 @@ pub struct ToolsWindow {
     tool: &'static str,
     tool_input: Entity<TextareaState>,
     tool_output: Entity<TextareaState>,
+    pending_live_compute: bool,
     saved_inputs: HashMap<&'static str, String>,
     saved_outputs: HashMap<&'static str, String>,
     _subs: Vec<Subscription>,
@@ -167,6 +170,9 @@ pub struct ToolsWindow {
     color_rgb: Rgb,
     color_picking: bool,
     color_pick_result: Option<(u8, u8, u8)>,
+    color_pad_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    color_hue_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    color_drag: u8,
 
     wifi_profiles: Vec<WifiProfile>,
     wifi_loading: bool,
@@ -175,6 +181,7 @@ pub struct ToolsWindow {
     wifi_dialog: Option<WifiProfile>,
     wifi_qr_png: Option<Vec<u8>>,
     wifi_qr_error: bool,
+    wifi_menu: Option<(Point<Pixels>, WifiProfile)>,
 
     time_method: usize,
     time_server: usize,
@@ -211,6 +218,12 @@ impl ToolsWindow {
         let curl_proxy_pass = ui::new_input(window, cx, "", "");
         let focus_handle = cx.focus_handle();
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&tool_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.pending_live_compute = true;
+                cx.notify();
+            }
+        }));
         for input in [
             key_input.clone(),
             iv_input.clone(),
@@ -226,8 +239,9 @@ impl ToolsWindow {
             hwnd,
             category: "crypto",
             tool: "sm4",
-            tool_input,
+            tool_input: tool_input.clone(),
             tool_output,
+            pending_live_compute: false,
             saved_inputs: HashMap::new(),
             saved_outputs: HashMap::new(),
             _subs: subs,
@@ -290,6 +304,9 @@ impl ToolsWindow {
             color_rgb: Rgb { r: 255, g: 0, b: 0 },
             color_picking: false,
             color_pick_result: None,
+            color_pad_bounds: Rc::new(Cell::new(None)),
+            color_hue_bounds: Rc::new(Cell::new(None)),
+            color_drag: 0,
             wifi_profiles: Vec::new(),
             wifi_loading: false,
             wifi_error: None,
@@ -297,6 +314,7 @@ impl ToolsWindow {
             wifi_dialog: None,
             wifi_qr_png: None,
             wifi_qr_error: false,
+            wifi_menu: None,
             time_method: 0,
             time_server: 0,
             time_utc: None,
@@ -390,6 +408,9 @@ impl ToolsWindow {
         let saved_out = self.saved_outputs.get(tool).cloned().unwrap_or_default();
         self.tool_input.update(cx, |s, cx| s.set_value(saved_in, window, cx));
         self.tool_output.update(cx, |s, cx| s.set_value(saved_out, window, cx));
+        if tool == "md5" || tool == "colorPicker" {
+            self.pending_live_compute = true;
+        }
         if tool == "wifiPassword" && !self.wifi_loaded_once {
             self.load_wifi(window, cx);
         }
@@ -402,7 +423,10 @@ impl ToolsWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            if self.wifi_dialog.is_some() {
+            if self.wifi_menu.is_some() {
+                self.wifi_menu = None;
+                cx.notify();
+            } else if self.wifi_dialog.is_some() {
                 self.wifi_dialog = None;
                 cx.notify();
             } else if self.save_config_open || self.manage_config_open {
@@ -465,18 +489,7 @@ impl ToolsWindow {
             self.time_status = t("Tools.Time.Fetching");
             self.time_status_error = false;
         }
-        let method = if self.time_method == 0 {
-            time_sync::SyncMethod::Ntp
-        } else {
-            time_sync::SyncMethod::Http
-        };
-        let target = if self.time_method == 0 {
-            let idx = self.time_server.min(time_sync::NTP_SERVERS.len() - 1);
-            time_sync::NTP_SERVERS[idx].1.to_string()
-        } else {
-            let idx = self.time_server.min(time_sync::HTTP_APIS.len() - 1);
-            time_sync::HTTP_APIS[idx].1.to_string()
-        };
+        let (method, target) = self.time_target();
         let settings = self.host.settings_snapshot();
         cx.spawn_in(window, async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
@@ -507,24 +520,58 @@ impl ToolsWindow {
         .detach();
     }
 
-    fn sync_system_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(utc) = self.time_utc else {
+    fn time_target(&self) -> (time_sync::SyncMethod, String) {
+        if self.time_method == 0 {
+            let idx = self.time_server.min(time_sync::NTP_SERVERS.len() - 1);
+            (
+                time_sync::SyncMethod::Ntp,
+                time_sync::NTP_SERVERS[idx].1.to_string(),
+            )
+        } else {
+            let idx = self.time_server.min(time_sync::HTTP_APIS.len() - 1);
+            (
+                time_sync::SyncMethod::Http,
+                time_sync::HTTP_APIS[idx].1.to_string(),
+            )
+        }
+    }
+
+    fn sync_beijing_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.time_loading {
             return;
-        };
+        }
         self.time_loading = true;
         self.time_status = t("Tools.Time.Fetching");
+        self.time_status_error = false;
+        let (method, target) = self.time_target();
+        let settings = self.host.settings_snapshot();
         cx.spawn_in(window, async move |this, cx| {
-            let task = cx.background_executor().spawn(async move { time_sync::apply_system_time(utc) });
+            let task = cx.background_executor().spawn(async move {
+                let res = match time_sync::get_beijing_time(&settings, method, &target) {
+                    Ok(res) => res,
+                    Err(e) => return Err((false, e)),
+                };
+                match time_sync::apply_system_time(res.utc) {
+                    Ok(()) => Ok(res),
+                    Err(e) => Err((true, e)),
+                }
+            });
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.time_loading = false;
                 match result {
-                    Ok(()) => {
+                    Ok(res) => {
+                        this.time_utc = Some(res.utc);
+                        this.time_fetched_at = Some(Instant::now());
                         this.time_status = t("Tools.Time.SyncSuccess");
                         this.time_status_error = false;
                     }
-                    Err(e) => {
-                        this.time_status = tf("Tools.Time.SyncFailed", &[&e]);
+                    Err((is_apply, e)) => {
+                        this.time_status = if is_apply {
+                            tf("Tools.Time.SyncFailed", &[&e])
+                        } else {
+                            e
+                        };
                         this.time_status_error = true;
                     }
                 }
@@ -532,6 +579,35 @@ impl ToolsWindow {
             });
         })
         .detach();
+    }
+
+    fn update_color_from_pointer(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.color_drag == 1 {
+            if let Some(bounds) = self.color_pad_bounds.get() {
+                let w = f32::from(bounds.size.width).max(1.0);
+                let h = f32::from(bounds.size.height).max(1.0);
+                let x = (f32::from(pos.x) - f32::from(bounds.origin.x)) / w;
+                let y = (f32::from(pos.y) - f32::from(bounds.origin.y)) / h;
+                let mut hsv = self.color_hsv;
+                hsv.s = x.clamp(0.0, 1.0) as f64;
+                hsv.v = (1.0 - y).clamp(0.0, 1.0) as f64;
+                self.color_hsv = hsv;
+                self.color_rgb = hsv_to_rgb(hsv);
+                self.pending_live_compute = true;
+                cx.notify();
+            }
+        } else if self.color_drag == 2 {
+            if let Some(bounds) = self.color_hue_bounds.get() {
+                let w = f32::from(bounds.size.width).max(1.0);
+                let x = (f32::from(pos.x) - f32::from(bounds.origin.x)) / w;
+                let mut hsv = self.color_hsv;
+                hsv.h = (x.clamp(0.0, 1.0) as f64) * 360.0;
+                self.color_hsv = hsv;
+                self.color_rgb = hsv_to_rgb(hsv);
+                self.pending_live_compute = true;
+                cx.notify();
+            }
+        }
     }
 
     fn run_current_tool(&mut self, window: &mut Window, cx: &mut Context<Self>, action: usize) {
@@ -952,9 +1028,13 @@ impl ToolsWindow {
     }
 
     fn copy_output(&mut self, cx: &mut Context<Self>) {
-        let output = self.tool_output.read(cx).value().to_string();
-        if !output.is_empty() {
-            platform::clipboard::set_text(&output);
+        let text = if self.tool == "qrCode" {
+            self.tool_input.read(cx).value().to_string()
+        } else {
+            self.tool_output.read(cx).value().to_string()
+        };
+        if !text.is_empty() {
+            platform::clipboard::set_text(&text);
         }
     }
 
@@ -1148,8 +1228,10 @@ impl ToolsWindow {
                     .child(section_title)
                     .child(input_area)
                     .child(ui::text_label(t("Tools.Md5.OutputFormat"), 12.0, 0.85, cx))
-                    .child(option_chips("md5-fmt", formats, self.md5_fmt, |this, i| this.md5_fmt = i, cx))
-                    .child(ui::button("md5-run", t("Tools.Btn.Convert"), ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run_current_tool(window, cx, 0))))
+                    .child(option_chips("md5-fmt", formats, self.md5_fmt, |this, i| {
+                        this.md5_fmt = i;
+                        this.pending_live_compute = true;
+                    }, cx))
                     .child(out_section);
             }
             "url" => {
@@ -1368,9 +1450,15 @@ impl ToolsWindow {
                     .child(
                         div().flex().flex_row().gap(px(8.))
                             .child(ui::button("fn-run", t("Tools.Btn.Generate"), ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run_current_tool(window, cx, 0))))
-                            .child(ui::button("fn-pick", t("Tools.FileNames.Placeholder"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                if let Some(p) = platform::pick_open_file(None) {
-                                    this.file_names_paths.push(p);
+                            .child(ui::button("fn-pick-files", t("Tools.FileNames.PickFiles"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                    this.file_names_paths.extend(paths.iter().map(|p| p.to_string_lossy().to_string()));
+                                }
+                                cx.notify();
+                            })))
+                            .child(ui::button("fn-pick-folder", t("Tools.FileNames.PickFolder"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    this.file_names_paths.push(path.to_string_lossy().to_string());
                                 }
                                 cx.notify();
                             }))),
@@ -1450,15 +1538,97 @@ impl ToolsWindow {
             }
             "colorPicker" => {
                 let preview = format!("#{:02X}{:02X}{:02X}", self.color_rgb.r, self.color_rgb.g, self.color_rgb.b);
-                let sv_bg = ui::hsla_u32(parse_hex_u32(&preview, 1.0));
                 let hsv = self.color_hsv;
+                let pure = hsv_to_rgb(Hsv { h: hsv.h, s: 1.0, v: 1.0 });
+                let pure_hsla = Hsla::from(rgba(((pure.r as u32) << 24) | ((pure.g as u32) << 16) | ((pure.b as u32) << 8) | 0xff));
+                let white = Hsla::from(rgba(0xffffffff));
+                let transparent = Hsla::from(rgba(0x00000000));
+                let black = Hsla::from(rgba(0x000000ff));
+                let pad_bounds_store = self.color_pad_bounds.clone();
+                let hue_bounds_store = self.color_hue_bounds.clone();
+                let sv_pad = div()
+                    .id("color-sv-pad")
+                    .relative()
+                    .w(px(260.))
+                    .h(px(170.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(colors.border)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                        this.color_drag = 1;
+                        this.update_color_from_pointer(event.position, cx);
+                    }))
+                    .child(div().absolute().left(px(0.)).top(px(0.)).size_full().bg(linear_gradient(90., linear_color_stop(white, 0.), linear_color_stop(pure_hsla, 1.))))
+                    .child(div().absolute().left(px(0.)).top(px(0.)).size_full().bg(linear_gradient(180., linear_color_stop(transparent, 0.), linear_color_stop(black, 1.))))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px((hsv.s as f32) * 260.0 - 8.0))
+                            .top(px(((1.0 - hsv.v) as f32) * 170.0 - 8.0))
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(white),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                pad_bounds_store.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full(),
+                    );
+                let mut hue_bar = div()
+                    .id("color-hue-bar")
+                    .relative()
+                    .w(px(260.))
+                    .h(px(14.))
+                    .rounded(px(7.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(colors.border)
+                    .flex()
+                    .flex_row()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                        this.color_drag = 2;
+                        this.update_color_from_pointer(event.position, cx);
+                    }));
+                for seg in 0..6 {
+                    let h0 = seg as f64 * 60.0;
+                    let h1 = (seg as f64 + 1.0) * 60.0;
+                    let c0 = hsv_to_rgb(Hsv { h: h0, s: 1.0, v: 1.0 });
+                    let c1 = hsv_to_rgb(Hsv { h: h1, s: 1.0, v: 1.0 });
+                    let s0 = Hsla::from(rgba(((c0.r as u32) << 24) | ((c0.g as u32) << 16) | ((c0.b as u32) << 8) | 0xff));
+                    let s1 = Hsla::from(rgba(((c1.r as u32) << 24) | ((c1.g as u32) << 16) | ((c1.b as u32) << 8) | 0xff));
+                    hue_bar = hue_bar.child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(s0, 0.), linear_color_stop(s1, 1.))));
+                }
+                hue_bar = hue_bar.child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            hue_bounds_store.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full(),
+                );
                 let output = color_output_text(self.color_hsv, self.color_rgb);
+                let _ = (preview, output);
+                let rgb_preview = format!("#{:02X}{:02X}{:02X}", self.color_rgb.r, self.color_rgb.g, self.color_rgb.b);
                 page = page
                     .child(section_title)
                     .child(
                         div().flex().flex_row().gap(px(12.)).items_center()
-                            .child(div().w(px(100.)).h(px(50.)).rounded(px(6.)).border_1().border_color(colors.border).bg(sv_bg))
-                            .child(div().text_size(px(13.)).child(preview))
+                            .child(div().w(px(100.)).h(px(50.)).rounded(px(6.)).border_1().border_color(colors.border).bg(Hsla::from(rgba(((self.color_rgb.r as u32) << 24) | ((self.color_rgb.g as u32) << 16) | ((self.color_rgb.b as u32) << 8) | 0xff))))
+                            .child(div().text_size(px(13.)).child(rgb_preview))
                             .child(ui::button("color-pick", if self.color_picking { t("Tools.Color.Picking") } else { t("Tools.Color.Pick") }, ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 if this.color_picking {
                                     return;
@@ -1477,50 +1647,53 @@ impl ToolsWindow {
                                             this.color_rgb = rgb;
                                             this.color_hsv = rgb_to_hsv(rgb);
                                             this.color_pick_result = Some((r, g, b));
+                                            this.pending_live_compute = true;
                                         }
                                         cx.notify();
                                     });
                                 }).detach();
                             }))),
                     )
+                    .child(sv_pad)
+                    .child(hue_bar)
                     .child(
-                        div().flex().flex_row().gap(px(8.)).items_center()
-                            .child(div().text_size(px(12.)).child("S"))
-                            .child(stepper_bar("color-s", self.color_hsv.s * 100.0, 0.0, 100.0, 1.0, |this, v| {
-                                let mut h = this.color_hsv;
-                                h.s = v / 100.0;
-                                this.color_hsv = h;
-                                this.color_rgb = hsv_to_rgb(h);
-                            }, cx)),
-                    )
-                    .child(
-                        div().flex().flex_row().gap(px(8.)).items_center()
-                            .child(div().text_size(px(12.)).child("V"))
-                            .child(stepper_bar("color-v", self.color_hsv.v * 100.0, 0.0, 100.0, 1.0, |this, v| {
-                                let mut h = this.color_hsv;
-                                h.v = v / 100.0;
-                                this.color_hsv = h;
-                                this.color_rgb = hsv_to_rgb(h);
-                            }, cx)),
-                    )
-                    .child(
-                        div().flex().flex_row().gap(px(8.)).items_center()
-                            .child(div().text_size(px(12.)).child("H"))
-                            .child(stepper_bar("color-h", self.color_hsv.h, 0.0, 360.0, 5.0, |this, v| {
-                                let mut h = this.color_hsv;
-                                h.h = v;
-                                this.color_hsv = h;
-                                this.color_rgb = hsv_to_rgb(h);
-                            }, cx)),
+                        div().flex().flex_row().gap(px(16.)).flex_wrap()
+                            .child(
+                                div().flex().flex_row().gap(px(6.)).items_center()
+                                    .child(div().w(px(16.)).text_size(px(12.)).child("S"))
+                                    .child(stepper_bar("color-s", self.color_hsv.s * 100.0, 0.0, 100.0, 1.0, |this, v| {
+                                        let mut h = this.color_hsv;
+                                        h.s = (v / 100.0).clamp(0.0, 1.0);
+                                        this.color_hsv = h;
+                                        this.color_rgb = hsv_to_rgb(h);
+                                        this.pending_live_compute = true;
+                                    }, cx)),
+                            )
+                            .child(
+                                div().flex().flex_row().gap(px(6.)).items_center()
+                                    .child(div().w(px(16.)).text_size(px(12.)).child("V"))
+                                    .child(stepper_bar("color-v", self.color_hsv.v * 100.0, 0.0, 100.0, 1.0, |this, v| {
+                                        let mut h = this.color_hsv;
+                                        h.v = (v / 100.0).clamp(0.0, 1.0);
+                                        this.color_hsv = h;
+                                        this.color_rgb = hsv_to_rgb(h);
+                                        this.pending_live_compute = true;
+                                    }, cx)),
+                            )
+                            .child(
+                                div().flex().flex_row().gap(px(6.)).items_center()
+                                    .child(div().w(px(16.)).text_size(px(12.)).child("H"))
+                                    .child(stepper_bar("color-h", self.color_hsv.h, 0.0, 360.0, 5.0, |this, v| {
+                                        let mut h = this.color_hsv;
+                                        h.h = v.clamp(0.0, 360.0);
+                                        this.color_hsv = h;
+                                        this.color_rgb = hsv_to_rgb(h);
+                                        this.pending_live_compute = true;
+                                    }, cx)),
+                            ),
                     )
                     .child(ui::section_title(t("Tools.Enc.Output"), cx))
                     .child(div().child(Textarea::new(&self.tool_output).h(px(150.)).w_full().readonly(true)))
-                    .child(ui::button("color-sync", t("Tools.Btn.Convert"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let _ = &output;
-                        let text = color_output_text(this.color_hsv, this.color_rgb);
-                        this.tool_output.update(cx, |s, cx| s.set_value(text, window, cx));
-                        cx.notify();
-                    })))
                     .child(self.copy_button(cx));
             }
             "wifiPassword" => {
@@ -1528,6 +1701,8 @@ impl ToolsWindow {
                     t("Tools.Wifi.Loading")
                 } else if let Some(err) = &self.wifi_error {
                     format!("✗ {err}")
+                } else if self.wifi_loaded_once && self.wifi_profiles.is_empty() {
+                    t("Tools.Wifi.ErrEmpty")
                 } else if self.wifi_loaded_once {
                     tf("Tools.Wifi.Count", &[&self.wifi_profiles.len().to_string()])
                 } else {
@@ -1539,7 +1714,9 @@ impl ToolsWindow {
                 for profile in &self.wifi_profiles {
                     let p = profile.clone();
                     let detail = if profile.authentication.trim().is_empty() { t("Tools.Wifi.Open") } else { profile.authentication.clone() };
-                    let mut row = div()
+                    let p = profile.clone();
+                    let row = div()
+                        .id(format!("wifi-row-{}", profile.name))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1549,15 +1726,12 @@ impl ToolsWindow {
                         .bg(colors.secondary.opacity(0.65))
                         .border_1()
                         .border_color(colors.border)
-                        .child(div().flex().flex_col().flex_1().child(div().text_size(px(13.)).child(profile.name.clone())).child(div().text_size(px(11.)).text_color(colors.muted_foreground).child(detail)))
-                        .child(ui::button(format!("wifi-view-{}", profile.name), t("Tools.Wifi.ViewPassword"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| this.open_wifi_dialog(p.clone(), cx))));
-                    if profile.has_password() {
-                        let p = profile.clone();
-                        row = row.child(ui::button(format!("wifi-copy-{}", profile.name), t("Tools.Wifi.CopyPassword"), ui::ButtonKind::Ghost, cx).on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            platform::clipboard::set_text(&p.password);
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                            this.wifi_menu = Some((event.position, p.clone()));
                             cx.notify();
-                        })));
-                    }
+                        }))
+                        .child(div().flex().flex_col().flex_1().child(div().text_size(px(13.)).child(profile.name.clone())).child(div().text_size(px(11.)).text_color(colors.muted_foreground).child(detail)));
                     col = col.child(row);
                 }
                 page = page.child(section_title).child(col);
@@ -1609,14 +1783,7 @@ impl ToolsWindow {
                     .child(option_chips("time-server", server_names, self.time_server, |this, i| this.time_server = i, cx))
                     .child(
                         div().flex().flex_row().gap(px(8.))
-                            .child(ui::button("time-fetch", t("Tools.Time.Fetching"), ui::ButtonKind::Secondary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.fetch_beijing_time(window, cx, false))))
-                            .child(ui::button("time-sync", t("Tools.Time.Sync"), ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if this.time_utc.is_some() {
-                                    this.sync_system_time(window, cx);
-                                } else {
-                                    this.fetch_beijing_time(window, cx, false);
-                                }
-                            }))),
+                            .child(ui::button("time-sync", t("Tools.Time.Sync"), ui::ButtonKind::Primary, cx).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.sync_beijing_time(window, cx)))),
                     )
                     .child(div().text_size(px(12.)).text_color(if self.time_status_error { ui::hsla_u32(0xff6b6bff) } else { colors.muted_foreground }).child(self.time_status.clone()));
             }
@@ -1878,6 +2045,25 @@ fn parse_hex_u32(hex: &str, alpha: f32) -> u32 {
 
 impl Render for ToolsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_live_compute {
+            self.pending_live_compute = false;
+            match self.tool {
+                "md5" => {
+                    let input = self.tool_input.read(cx).value().to_string();
+                    let out = if input.is_empty() {
+                        String::new()
+                    } else {
+                        text::md5_format(&input, self.md5_fmt as u32)
+                    };
+                    self.tool_output.update(cx, |s, cx| s.set_value(out, window, cx));
+                }
+                "colorPicker" => {
+                    let out = color_output_text(self.color_hsv, self.color_rgb);
+                    self.tool_output.update(cx, |s, cx| s.set_value(out, window, cx));
+                }
+                _ => {}
+            }
+        }
         let colors = cx.theme().colors;
         let viewport = window.viewport_size();
         let title = format!("{} {}", crate::state::display_title(), t("Main.Tools"));
@@ -1954,6 +2140,14 @@ impl Render for ToolsWindow {
             .bg(colors.background.opacity(0.94))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _w, cx| {
+                if this.color_drag != 0 && event.dragging() {
+                    this.update_color_from_pointer(event.position, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _w, _cx| {
+                this.color_drag = 0;
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 if this.tool == "fileNames" {
                     for p in paths.paths() {
@@ -1974,6 +2168,79 @@ impl Render for ToolsWindow {
                     .child(right),
             );
 
+        // WiFi 右键菜单：查看密码和二维码 / 复制密码
+        if let Some((pos, profile)) = self.wifi_menu.clone() {
+            if self.wifi_dialog.is_none() {
+                root = root.child(
+                    div()
+                        .id("wifi-menu-backdrop")
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                            this.wifi_menu = None;
+                            cx.notify();
+                        })),
+                );
+                let p_view = profile.clone();
+                let p_copy = profile.clone();
+                let has_pwd = profile.has_password();
+                root = root.child(
+                    div()
+                        .id("wifi-menu")
+                        .absolute()
+                        .left(pos.x)
+                        .top(pos.y)
+                        .min_w(px(170.))
+                        .bg(colors.popover)
+                        .border_1()
+                        .border_color(colors.border)
+                        .rounded(px(8.))
+                        .p(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .occlude()
+                        .child(
+                            div()
+                                .id("wifi-menu-view")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(13.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(colors.list_hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.wifi_menu = None;
+                                    this.open_wifi_dialog(p_view.clone(), cx);
+                                }))
+                                .child(t("Tools.Wifi.ViewPassword")),
+                        )
+                        .child(
+                            div()
+                                .id("wifi-menu-copy")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .text_size(px(13.))
+                                .when(!has_pwd, |d| d.opacity(0.4))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(colors.list_hover))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.wifi_menu = None;
+                                    if has_pwd && !p_copy.password.is_empty() {
+                                        platform::clipboard::set_text(&p_copy.password);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(t("Tools.Wifi.CopyPassword")),
+                        ),
+                );
+            }
+        }
         // WiFi 密码对话框
         if let Some(profile) = &self.wifi_dialog {
             let payload = misc::wifi_qr_payload(&profile.name, &profile.password, &profile.authentication, profile.is_hidden);

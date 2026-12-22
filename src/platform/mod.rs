@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod icon;
 pub mod shell;
+pub mod toast;
 pub mod tray;
 pub mod win;
 

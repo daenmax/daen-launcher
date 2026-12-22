@@ -747,5 +747,18 @@
   "About.Update.DirNotWritable": "程序所在目录不可写，无法自动更新。请手动下载新版本替换",
   "About.Update.BackgroundDownloading": "正在后台下载更新 {0}… {1}%",
   "About.Update.BackgroundDownloadingUnknown": "正在后台下载更新 {0}…",
-  "Tools.Qr.ErrTooLong": "内容过长，超出二维码容量（约 2900 字节），请缩短内容或降低纠错级别"
+  "Tools.FileNames.PickFiles": "选择文件",
+  "Tools.FileNames.PickFolder": "选择文件夹",
+  "Tools.Enc.ErrBase64": "Base64 解码失败",
+  "Tools.Enc.ErrHexLength": "Hex 字符串长度必须为偶数",
+  "Tools.Enc.ErrHex": "Hex 格式不正确",
+  "Tools.Enc.ErrKeyInvalid": "密钥无效",
+  "Tools.Enc.ErrIvLength": "IV 长度必须为 16 字节",
+  "Tools.Enc.ErrNoPaddingSize": "NoPadding 下数据长度必须为 16 的倍数",
+  "Tools.Enc.ErrCipherLength": "密文长度不是 16 的倍数",
+  "Tools.Enc.ErrPadding": "填充数据无效",
+  "Tools.Enc.ErrGcmShort": "GCM 密文长度不足",
+  "Tools.Enc.ErrGcmTag": "GCM 校验失败，密文或密钥/IV 不正确",
+  "Tools.Ts.ErrRange": "时间戳超出范围",
+  "Tools.Ts.ErrParse": "无法解析时间"
 }

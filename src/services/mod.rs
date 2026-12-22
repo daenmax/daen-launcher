@@ -10,3 +10,6 @@ pub mod update_service;
 pub mod wallpaper_service;
 pub mod webnote;
 pub mod wifi;
+
+#[cfg(test)]
+mod verification;

@@ -65,6 +65,7 @@ enum MenuKind {
     },
     BlankPanel {
         sub_id: String,
+        add_open: bool,
     },
     MoreFeatures,
 }
@@ -114,6 +115,8 @@ enum MainDialog {
         path: Entity<InputState>,
         name: Entity<InputState>,
         remark: Entity<InputState>,
+        name_edited: bool,
+        auto_filling: bool,
     },
     UwpPicker {
         sub_id: String,
@@ -492,6 +495,65 @@ impl MainWindow {
         let path = self.make_input(window, cx, &placeholder, "");
         let name = self.make_input(window, cx, &t("Dialog.ItemName"), "");
         let remark = self.make_input(window, cx, &t("Dialog.ItemRemark"), "");
+        // 路径/名称变化：网址输入合法时若名称未被手动填写，自动用主机名回填（与 C# 版一致）
+        let path_sub = cx.subscribe_in(&path, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let Some(MainDialog::AddText {
+                    item_type,
+                    path,
+                    name,
+                    name_edited,
+                    auto_filling,
+                    ..
+                }) = this.dialog.as_mut()
+                else {
+                    return;
+                };
+                if *item_type != LauncherItemType::Url || *name_edited || *auto_filling {
+                    cx.notify();
+                    return;
+                }
+                let text = path.read(cx).value().trim().to_string();
+                if !is_valid_url_input(&text) {
+                    cx.notify();
+                    return;
+                }
+                let normalized = normalize_url_input(&text);
+                let auto = url::Url::parse(&normalized)
+                    .ok()
+                    .and_then(|u| u.host_str().filter(|h| !h.is_empty()).map(|h| h.to_string()))
+                    .unwrap_or_else(|| normalized.clone());
+                if *auto_filling {
+                    cx.notify();
+                    return;
+                }
+                *auto_filling = true;
+                name.update(cx, |st, cx| st.set_value(auto, window, cx));
+                // 程序回填可能同步触发 Change 回调，恢复标记后手动写入不覆盖 name_edited
+                if let Some(MainDialog::AddText { auto_filling, .. }) = this.dialog.as_mut() {
+                    *auto_filling = false;
+                }
+            }
+            cx.notify();
+        });
+        let name_sub = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _w, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Some(MainDialog::AddText {
+                    name,
+                    name_edited,
+                    auto_filling,
+                    ..
+                }) = this.dialog.as_mut()
+                {
+                    if !*auto_filling {
+                        *name_edited = !name.read(cx).value().is_empty();
+                    }
+                }
+            }
+            cx.notify();
+        });
+        self._subs.push(path_sub);
+        self._subs.push(name_sub);
         self.dialog_error = None;
         self.dialog = Some(MainDialog::AddText {
             sub_id,
@@ -499,6 +561,8 @@ impl MainWindow {
             path,
             name,
             remark,
+            name_edited: false,
+            auto_filling: false,
         });
         cx.notify();
     }
@@ -757,6 +821,7 @@ impl MainWindow {
                     path,
                     name,
                     remark,
+                    ..
                 }) = self.dialog.as_ref()
                 else {
                     return;
@@ -1152,8 +1217,8 @@ impl MainWindow {
                 this.handle_item_drop(drag, &sub_for_drop, &item_drop.id, cx);
             }))
             .child(content)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                if event.button == MouseButton::Right {
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                {
                     cx.stop_propagation();
                     let cat_id = this.current_category_id();
                     this.menu = Some(MenuState {
@@ -1280,14 +1345,15 @@ impl MainWindow {
                 .flex_col()
                 .flex_1()
                 .p(px(4.))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                    if event.button == MouseButton::Right {
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    {
                         cx.stop_propagation();
                         this.current_sub = Some(sub_id.clone());
                         this.menu = Some(MenuState {
                             pos: event.position,
                             kind: MenuKind::BlankPanel {
                                 sub_id: sub_id.clone(),
+                                add_open: false,
                             },
                         });
                         cx.notify();
@@ -1365,14 +1431,15 @@ impl MainWindow {
                         .border_1()
                         .border_color(colors.border)
                         .bg(colors.group_box.opacity(0.65))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                            if event.button == MouseButton::Right {
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                            {
                                 cx.stop_propagation();
                                 this.current_sub = Some(sub_for_ctx.clone());
                                 this.menu = Some(MenuState {
                                     pos: event.position,
                                     kind: MenuKind::BlankPanel {
                                         sub_id: sub_for_ctx.clone(),
+                                        add_open: false,
                                     },
                                 });
                                 cx.notify();
@@ -1429,7 +1496,7 @@ impl MainWindow {
                         .flex()
                         .flex_col()
                         .child(tabs)
-                        .child(div().id("panel-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .child(div().id("panel-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
                         .into_any_element()
                 }
                 SubCategoryTabVisualStyle::Highlight => {
@@ -1484,7 +1551,7 @@ impl MainWindow {
                         .flex()
                         .flex_col()
                         .child(tabs)
-                        .child(div().id("panel-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .child(div().id("panel-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
                         .into_any_element()
                 }
             },
@@ -1910,30 +1977,13 @@ impl MainWindow {
                     ));
                 }
             }
-            MenuKind::BlankPanel { sub_id } => {
+            MenuKind::BlankPanel { sub_id, add_open } => {
                 let sub_id = sub_id.clone();
-                for (key, kind) in [
-                    ("Main.Item.Add.Exe", "exe"),
-                    ("Main.Item.Add.Lnk", "lnk"),
-                    ("Main.Item.Add.Folder", "folder"),
-                    ("Main.Item.Add.File", "file"),
-                    ("Main.Item.Add.Url", "url"),
-                    ("Main.Item.Add.Uwp", "uwp"),
-                    ("Main.Item.Add.Protocol", "protocol"),
-                ] {
-                    let sub = sub_id.clone();
-                    let kind = kind.to_string();
-                    items.push((
-                        t(key),
-                        Box::new(move |this, cx| {
-                            this.pending_action = Some(PendingAction::AddFromMenu {
-                                sub_id: sub.clone(),
-                                kind: kind.clone(),
-                            });
-                            cx.notify();
-                        }),
-                    ));
-                }
+                // 与 C# 版一致：右键菜单先显示"添加项目"子菜单入口（点击/展开后出现七种类型）
+                items.push((
+                    format!("{}  ▸", t("Main.Item.Add")),
+                    Box::new(|_this, _cx| {}),
+                ));
                 let sub = sub_id.clone();
                 items.push((
                     t("Main.Item.RefreshItems"),
@@ -1942,6 +1992,7 @@ impl MainWindow {
                         cx.notify();
                     }),
                 ));
+                let _ = add_open;
             }
             MenuKind::MoreFeatures => {
                 let settings = self.host.settings_snapshot();
@@ -1972,8 +2023,15 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .occlude();
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let blank_sub = match &menu.kind {
+            MenuKind::BlankPanel { sub_id, .. } => Some(sub_id.clone()),
+            _ => None,
+        };
+        let blank_add_open = matches!(&menu.kind, MenuKind::BlankPanel { add_open: true, .. });
         for (idx, (label, action)) in items.into_iter().enumerate() {
+            let open_add_submenu = blank_sub.is_some() && idx == 0;
             panel = panel.child(
                 div()
                     .id(format!("menu-item-{}", idx))
@@ -1984,11 +2042,75 @@ impl MainWindow {
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.list_hover))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.menu = None;
-                        action(this, cx);
+                        if open_add_submenu {
+                            // 打开子菜单，保留当前菜单
+                            if let Some(menu) = this.menu.as_mut()
+                                && let MenuKind::BlankPanel { add_open, .. } = &mut menu.kind
+                            {
+                                *add_open = true;
+                            }
+                        } else {
+                            this.menu = None;
+                            action(this, cx);
+                        }
+                        cx.notify();
                     }))
                     .child(label),
             );
+        }
+        // "添加项目"子菜单面板
+        if blank_add_open && let Some(sub_id) = blank_sub {
+            let menu_pos = menu.pos;
+            let mut add_panel = div()
+                .id("menu-add-submenu")
+                .absolute()
+                .left(px(188.))
+                .top(px(0.))
+                .min_w(px(170.))
+                .bg(colors.popover)
+                .border_1()
+                .border_color(colors.border)
+                .rounded(px(8.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .occlude();
+            for (idx, (key, kind)) in [
+                ("Main.Item.Add.Exe", "exe"),
+                ("Main.Item.Add.Lnk", "lnk"),
+                ("Main.Item.Add.Folder", "folder"),
+                ("Main.Item.Add.File", "file"),
+                ("Main.Item.Add.Url", "url"),
+                ("Main.Item.Add.Uwp", "uwp"),
+                ("Main.Item.Add.Protocol", "protocol"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let sub = sub_id.clone();
+                let kind = kind.to_string();
+                add_panel = add_panel.child(
+                    div()
+                        .id(format!("menu-add-item-{}", idx))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.list_hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            this.menu = None;
+                            this.pending_action = Some(PendingAction::AddFromMenu {
+                                sub_id: sub.clone(),
+                                kind: kind.clone(),
+                            });
+                            cx.notify();
+                        }))
+                        .child(t(key)),
+                );
+            }
+            panel = panel.child(add_panel);
         }
         div()
             .id("menu-backdrop")
@@ -2266,6 +2388,19 @@ impl MainWindow {
             MainDialog::Confirm { .. } => (t("Dialog.Delete"), true),
             _ => (t("Dialog.Save"), true),
         };
+        // 与 C# 版一致：添加网址/协议需地址合法；UWP 选择器需选中应用，否则主按钮禁用
+        let save_enabled = match dialog {
+            MainDialog::AddText { item_type, path, .. } => {
+                let v = path.read(cx).value().to_string();
+                if *item_type == LauncherItemType::Url {
+                    is_valid_url_input(&v)
+                } else {
+                    is_valid_protocol_input(&v)
+                }
+            }
+            MainDialog::UwpPicker { selected, .. } => selected.is_some(),
+            _ => true,
+        };
         let mut footer = div().flex().flex_row().justify_end().gap(px(8.)).pt(px(4.));
         if show_cancel {
             footer = footer.child(
@@ -2274,8 +2409,13 @@ impl MainWindow {
             );
         }
         footer = footer.child(
-            ui::button("dialog-save", primary_label, ui::ButtonKind::Primary, cx)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.save_dialog(window, cx))),
+            ui::button("dialog-save", primary_label, if save_enabled { ui::ButtonKind::Primary } else { ui::ButtonKind::Secondary }, cx)
+                .when(!save_enabled, |d| d.opacity(0.45))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if save_enabled {
+                        this.save_dialog(window, cx);
+                    }
+                })),
         );
         div().flex().flex_col().gap(px(6.)).child(content).child(footer).into_any_element()
     }
@@ -2441,14 +2581,61 @@ impl MainWindow {
             }
             col = col.child(row);
         }
+        // 自定义分组（data/icon/group_xxx）：按分组展示其中的 PNG 图标（与 C# 版分组 Tab 等价的可见列表）
         for (group_name, dir) in get_group_folders() {
-            if let Some(first_file) = crate::services::icon_service::get_group_icon_files(&dir)
-                .into_iter()
-                .next()
-            {
-                let _ = group_name;
-                let _ = first_file;
+            let files = crate::services::icon_service::get_group_icon_files(&dir);
+            if files.is_empty() {
+                continue;
             }
+            let mut row = div()
+                .id(format!("group-icon-row-{}", group_name))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.muted_foreground)
+                        .child(group_name.clone()),
+                )
+                .child(
+                    div()
+                        .id(format!("group-icons-{}", group_name))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .max_h(px(70.))
+                        .overflow_y_scroll(),
+                );
+            let mut tiles = div().flex().flex_row().flex_wrap().gap(px(4.));
+            for name in files {
+                let icon_name = name.clone();
+                let selected = icon == name;
+                let png = std::fs::read(dir.join(&name)).ok();
+                tiles = tiles.child(
+                    div()
+                        .id(format!("groupicon-{}-{}", group_name, name))
+                        .w(px(34.))
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if selected { colors.primary } else { colors.border })
+                        .cursor_pointer()
+                        .when_some(png, |d, bytes| {
+                            d.child(img(ui::png_image(&bytes)).w(px(24.)).h(px(24.)))
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            this.set_dialog_icon(&icon_name);
+                            cx.notify();
+                        })),
+                );
+            }
+            row = row.child(tiles);
+            col = col.child(row);
         }
         col.into_any_element()
     }
@@ -2705,8 +2892,8 @@ impl Render for MainWindow {
                     this.menu = None;
                     cx.notify();
                 }))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
-                    if event.button == MouseButton::Right {
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                    {
                         cx.stop_propagation();
                         this.selected_category = idx;
                         this.current_sub = None;
@@ -2753,14 +2940,12 @@ impl Render for MainWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
-                if event.button == MouseButton::Right {
-                    this.menu = Some(MenuState {
-                        pos: event.position,
-                        kind: MenuKind::CategoryBlank,
-                    });
-                    cx.notify();
-                }
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _w, cx| {
+                this.menu = Some(MenuState {
+                    pos: event.position,
+                    kind: MenuKind::CategoryBlank,
+                });
+                cx.notify();
             }))
             .child(
                 div()
@@ -2793,6 +2978,18 @@ impl Render for MainWindow {
             .child(div().w(px(1.)).h_full().bg(colors.border));
 
         let panel = self.render_panel(&settings, &data, right_width, cx);
+        // 面板任意空白处右键都弹出"添加项目/刷新项目"菜单（对齐 C# 版 PanelHost 右键行为）：
+        // 项目/卡片自身的右键菜单会 stop_propagation，因此这里只会收到真正的空白区域右键。
+        let fallback_sub = data
+            .categories
+            .get(self.selected_category)
+            .and_then(|cat| {
+                cat.sub_categories
+                    .iter()
+                    .find(|s| Some(&s.id) == self.current_sub.as_ref())
+                    .or_else(|| cat.sub_categories.first())
+                    .map(|s| s.id.clone())
+            });
 
         let root_content = div()
             .flex()
@@ -2803,7 +3000,27 @@ impl Render for MainWindow {
             .pb(px(8.))
             .child(left_pane)
             .child(splitter)
-            .child(div().flex_1().min_w(px(0.)).h_full().child(panel));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
+                        if let Some(sub_id) = fallback_sub.clone() {
+                            cx.stop_propagation();
+                            this.current_sub = Some(sub_id.clone());
+                            this.menu = Some(MenuState {
+                                pos: event.position,
+                                kind: MenuKind::BlankPanel {
+                                    sub_id,
+                                    add_open: false,
+                                },
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .child(panel),
+            );
 
         let mut root = div()
             .id("main-root")

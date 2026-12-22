@@ -36,9 +36,9 @@ pub fn md5_format(input: &str, mode: u32) -> String {
     let upper = hex.to_uppercase();
     match mode {
         0 => upper,
-        1 => upper[8..24].to_string(),
-        2 => hex[8..24].to_string(),
-        3 => hex,
+        1 => hex,
+        2 => upper[8..24].to_string(),
+        3 => hex[8..24].to_string(),
         _ => upper,
     }
 }
@@ -110,7 +110,10 @@ pub fn unescape_custom(text: &str) -> String {
                     'n' => out.push('\n'),
                     't' => out.push('\t'),
                     '\\' => out.push('\\'),
-                    other => out.push(other),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                 }
             } else {
                 out.push('\\');
@@ -262,6 +265,34 @@ pub fn to_camel(input: &str) -> String {
     lines.join("\r\n")
 }
 
+fn compare_culture(a: &str, b: &str) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Globalization::CompareStringEx;
+        use windows::core::PCWSTR;
+        let aw: Vec<u16> = a.encode_utf16().collect();
+        let bw: Vec<u16> = b.encode_utf16().collect();
+        let res = CompareStringEx(
+            PCWSTR::null(),
+            windows::Win32::Globalization::COMPARE_STRING_FLAGS(0),
+            &aw,
+            &bw,
+            None,
+            None,
+            None,
+        );
+        match res.0 {
+            1 => std::cmp::Ordering::Less,
+            3 => std::cmp::Ordering::Greater,
+            _ => a.to_lowercase().cmp(&b.to_lowercase()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 fn leading_number(line: &str) -> f64 {
     let trimmed = line.trim_start();
     let mut end = 0usize;
@@ -304,8 +335,8 @@ impl SortMode {
 pub fn sort_lines(input: &str, mode: SortMode) -> String {
     let mut lines = split_lines_owned(input);
     match mode {
-        SortMode::AlphaAsc => lines.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase())),
-        SortMode::AlphaDesc => lines.sort_by(|a, b| b.to_lowercase().cmp(&a.to_lowercase())),
+        SortMode::AlphaAsc => lines.sort_by(|a, b| compare_culture(a, b)),
+        SortMode::AlphaDesc => lines.sort_by(|a, b| compare_culture(b, a)),
         SortMode::NumAsc => lines.sort_by(|a, b| {
             leading_number(a)
                 .partial_cmp(&leading_number(b))

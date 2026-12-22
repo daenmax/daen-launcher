@@ -9,6 +9,8 @@ use ghash::GHash;
 use rand::RngCore;
 use sm4::Sm4;
 
+use crate::i18n::{t, tf};
+
 pub const BLOCK_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +55,7 @@ impl CipherMode {
             "Tools.Enc.OFB" => Ok(Self::Ofb),
             "Tools.Enc.CTR" => Ok(Self::Ctr),
             "Tools.Enc.GCM" => Ok(Self::Gcm),
-            other => Err(format!("不支持的加密模式：{other}")),
+            other => Err(format!("{}：{other}", t("Tools.Enc.ErrMode"))),
         }
     }
 
@@ -126,7 +128,7 @@ pub fn decode_encoding(text: &str, encoding: Encoding) -> Result<Vec<u8>, String
         Encoding::Base64 => {
             let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             B64.decode(cleaned.as_bytes())
-                .map_err(|e| format!("Base64 解码失败：{e}"))
+                .map_err(|_| t("Tools.Enc.ErrBase64"))
         }
     }
 }
@@ -140,7 +142,13 @@ pub fn encode_encoding(bytes: &[u8], encoding: OutputEncoding, upper: bool) -> S
             }
             s
         }
-        OutputEncoding::Base64 => B64.encode(bytes),
+        OutputEncoding::Base64 => {
+            let mut s = B64.encode(bytes);
+            if upper {
+                s = s.to_uppercase();
+            }
+            s
+        }
     }
 }
 
@@ -162,21 +170,30 @@ pub fn encode_text_output(bytes: &[u8], encoding: Encoding, upper: bool) -> Stri
             }
             s
         }
-        Encoding::Base64 => B64.encode(bytes),
+        Encoding::Base64 => {
+            let mut s = B64.encode(bytes);
+            if upper {
+                s = s.to_uppercase();
+            }
+            s
+        }
     }
 }
 
 pub fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
     if cleaned.len() % 2 != 0 {
-        return Err("Hex 字符串长度必须为偶数".into());
+        return Err(t("Tools.Enc.ErrHexLength"));
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
     let bytes = cleaned.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let hi = hex_val(bytes[i]).ok_or_else(|| "Hex 格式不正确".to_string())?;
-        let lo = hex_val(bytes[i + 1]).ok_or_else(|| "Hex 格式不正确".to_string())?;
+        let hi = hex_val(bytes[i]).ok_or_else(|| t("Tools.Enc.ErrHex"))?;
+        let lo = hex_val(bytes[i + 1]).ok_or_else(|| t("Tools.Enc.ErrHex"))?;
         out.push((hi << 4) | lo);
         i += 2;
     }
@@ -204,28 +221,28 @@ impl AnyCipher {
         match algo {
             Algo::Sm4 => {
                 if key.len() != 16 {
-                    return Err(format!(
-                        "SM4 密钥长度必须为 16 字节（当前 {} 字节）",
-                        key.len()
+                    return Err(tf(
+                        "Tools.Enc.ErrKeyLengthSm4",
+                        &[&key.len().to_string()],
                     ));
                 }
                 Ok(Self::Sm4(
-                    Sm4::new_from_slice(key).map_err(|_| "SM4 密钥无效".to_string())?,
+                    Sm4::new_from_slice(key).map_err(|_| t("Tools.Enc.ErrKeyInvalid"))?,
                 ))
             }
             Algo::Aes => match key.len() {
                 16 => Ok(Self::Aes128(
-                    Aes128::new_from_slice(key).map_err(|_| "AES 密钥无效".to_string())?,
+                    Aes128::new_from_slice(key).map_err(|_| t("Tools.Enc.ErrKeyInvalid"))?,
                 )),
                 24 => Ok(Self::Aes192(
-                    Aes192::new_from_slice(key).map_err(|_| "AES 密钥无效".to_string())?,
+                    Aes192::new_from_slice(key).map_err(|_| t("Tools.Enc.ErrKeyInvalid"))?,
                 )),
                 32 => Ok(Self::Aes256(
-                    Aes256::new_from_slice(key).map_err(|_| "AES 密钥无效".to_string())?,
+                    Aes256::new_from_slice(key).map_err(|_| t("Tools.Enc.ErrKeyInvalid"))?,
                 )),
-                n => Err(format!(
-                    "AES 密钥长度必须为 16/24/32 字节（当前 {} 字节）",
-                    n
+                n => Err(tf(
+                    "Tools.Enc.ErrKeyLengthAes",
+                    &[&n.to_string()],
                 )),
             },
         }
@@ -295,7 +312,7 @@ fn validate_iv(mode: CipherMode, iv: &[u8]) -> Result<(), String> {
         // GCM 允许任意长度 IV；空 IV 由调用方替换为 12 字节全零。
         Ok(())
     } else if iv.len() != BLOCK_SIZE {
-        return Err("invalid IV length".into());
+        return Err(t("Tools.Enc.ErrIvLength"));
     } else {
         Ok(())
     }
@@ -308,7 +325,7 @@ pub fn pad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
     match padding {
         Padding::None => {
             if data.len() % BLOCK_SIZE != 0 {
-                return Err("NoPadding 下数据长度必须为 16 的倍数".into());
+                return Err(t("Tools.Enc.ErrNoPaddingSize"));
             }
             return Ok(out);
         }
@@ -316,9 +333,7 @@ pub fn pad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
             out.extend(std::iter::repeat_n(pad_len as u8, pad_len));
         }
         Padding::Zeros => {
-            if pad_len != BLOCK_SIZE {
-                out.extend(std::iter::repeat_n(0u8, pad_len));
-            }
+            out.extend(std::iter::repeat_n(0u8, pad_len));
         }
         Padding::Iso10126 => {
             if pad_len > 1 {
@@ -343,17 +358,17 @@ pub fn pad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
 /// 去除填充。
 pub fn unpad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
     if data.is_empty() || data.len() % BLOCK_SIZE != 0 {
-        return Err("密文长度不是 16 的倍数".into());
+        return Err(t("Tools.Enc.ErrCipherLength"));
     }
     match padding {
         Padding::None => Ok(data.to_vec()),
         Padding::Pkcs5 | Padding::Pkcs7 => {
             let n = *data.last().unwrap() as usize;
             if n == 0 || n > BLOCK_SIZE || n > data.len() {
-                return Err("填充数据无效".into());
+                return Err(t("Tools.Enc.ErrPadding"));
             }
             if !data[data.len() - n..].iter().all(|&b| b as usize == n) {
-                return Err("填充数据无效".into());
+                return Err(t("Tools.Enc.ErrPadding"));
             }
             Ok(data[..data.len() - n].to_vec())
         }
@@ -367,7 +382,7 @@ pub fn unpad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
         Padding::Iso10126 | Padding::AnsiX923 => {
             let n = *data.last().unwrap() as usize;
             if n == 0 || n > BLOCK_SIZE || n > data.len() {
-                return Err("填充数据无效".into());
+                return Err(t("Tools.Enc.ErrPadding"));
             }
             Ok(data[..data.len() - n].to_vec())
         }
@@ -377,7 +392,7 @@ pub fn unpad(data: &[u8], padding: Padding) -> Result<Vec<u8>, String> {
                 i -= 1;
             }
             if i == 0 || data[i - 1] != 0x80 {
-                return Err("填充数据无效".into());
+                return Err(t("Tools.Enc.ErrPadding"));
             }
             Ok(data[..i - 1].to_vec())
         }
@@ -615,7 +630,7 @@ fn gcm_encrypt(cipher: &AnyCipher, data: &[u8], iv: &[u8]) -> Vec<u8> {
 
 fn gcm_decrypt(cipher: &AnyCipher, data: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < BLOCK_SIZE {
-        return Err("GCM 密文长度不足".into());
+        return Err(t("Tools.Enc.ErrGcmShort"));
     }
     let (ciphertext, tag) = data.split_at(data.len() - BLOCK_SIZE);
     let mut zero = [0u8; BLOCK_SIZE];
@@ -628,7 +643,7 @@ fn gcm_decrypt(cipher: &AnyCipher, data: &[u8], iv: &[u8]) -> Result<Vec<u8>, St
         diff |= expected[i] ^ tag[i];
     }
     if diff != 0 {
-        return Err("GCM 校验失败，密文或密钥/IV 不正确".into());
+        return Err(t("Tools.Enc.ErrGcmTag"));
     }
     let mut counter = j0;
     let v = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]])
@@ -646,12 +661,12 @@ fn decode_cipher_text(text: &str, format: OutputEncoding) -> Result<Vec<u8>, Str
                 .chars()
                 .filter(|c| !matches!(c, ' ' | ':' | '\n' | '\r' | '\t'))
                 .collect();
-            decode_hex(&cleaned).map_err(|_| "密文格式不正确（无法按输出格式解码）".to_string())
+            decode_hex(&cleaned).map_err(|_| t("Tools.Enc.ErrCipherFormat"))
         }
         OutputEncoding::Base64 => {
             let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
             B64.decode(cleaned.as_bytes())
-                .map_err(|_| "密文格式不正确（无法按输出格式解码）".to_string())
+                .map_err(|_| t("Tools.Enc.ErrCipherFormat"))
         }
     }
 }
@@ -660,7 +675,7 @@ fn decode_cipher_text(text: &str, format: OutputEncoding) -> Result<Vec<u8>, Str
 pub fn transform(req: &CryptoRequest) -> Result<String, String> {
     let key = decode_encoding(req.key_text.trim(), req.key_format)?;
     if key.is_empty() {
-        return Err("请输入密钥".into());
+        return Err(t("Tools.Enc.ErrKeyEmpty"));
     }
     let cipher = AnyCipher::new(req.algo, &key)?;
     let needs_iv = req.mode != CipherMode::Ecb;
