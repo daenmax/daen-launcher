@@ -1325,6 +1325,8 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
+        let paper_bg = ui::paper_bg(cx);
+        let hover_bg = ui::hover_bg(cx);
         let Some(category) = data.categories.get(self.selected_category) else {
             return div().into_any_element();
         };
@@ -1432,7 +1434,7 @@ impl MainWindow {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(colors.border)
-                        .bg(colors.group_box.opacity(0.65))
+                        .bg(ui::layer_bg(cx))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                             {
                                 cx.stop_propagation();
@@ -1473,8 +1475,8 @@ impl MainWindow {
                                 .px(px(12.))
                                 .py(px(6.))
                                 .rounded_t(px(6.))
-                                .when(selected, |d| d.bg(colors.secondary))
-                                .hover(|s| s.bg(colors.list_hover))
+                                .when(selected, move |d| d.bg(paper_bg))
+                                .hover(move |s| s.bg(hover_bg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.current_sub = Some(sub_for_click.clone());
@@ -1516,8 +1518,8 @@ impl MainWindow {
                                 .px(px(12.))
                                 .py(px(6.))
                                 .rounded(px(6.))
-                                .when(selected, |d| d.bg(colors.secondary).font_weight(FontWeight::SEMIBOLD))
-                                .hover(|s| s.bg(colors.list_hover))
+                                .when(selected, move |d| d.bg(paper_bg).font_weight(FontWeight::SEMIBOLD))
+                                .hover(move |s| s.bg(hover_bg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.current_sub = Some(sub_for_click.clone());
@@ -2806,6 +2808,8 @@ impl Render for MainWindow {
         let viewport = window.viewport_size();
         let right_width = (f32::from(viewport.width) as f64 - self.left_pane_width - 16.0).max(100.0);
         let panel_bg = ui::window_bg(cx);
+        let paper_bg = ui::paper_bg(cx);
+        let hover_bg = ui::hover_bg(cx);
 
         // 标题栏：参照 Argus，内容区注册原生 Drag 命中区（系统处理拖动/双击最大化），
         // 设置与关闭按钮独立于拖动区。
@@ -2908,8 +2912,8 @@ impl Render for MainWindow {
                 .py(px(6.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(selected, |d| d.bg(colors.secondary))
-                .hover(|s| s.bg(colors.list_hover))
+                .when(selected, move |d| d.bg(paper_bg))
+                .hover(move |s| s.bg(hover_bg))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                     let _ = &cat_id_click;
                     this.selected_category = idx;
@@ -3031,6 +3035,9 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
+                    .rounded(px(8.))
+                    .bg(paper_bg)
+                    .overflow_hidden()
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                         if let Some(sub_id) = fallback_sub.clone() {
                             cx.stop_propagation();
@@ -3050,6 +3057,7 @@ impl Render for MainWindow {
 
         let mut root = div()
             .id("main-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -3090,6 +3098,7 @@ impl Render for MainWindow {
                 }
                 cx.notify();
             }))
+            .children(ui::frame_layer(cx))
             .child(title_bar)
             .child(root_content);
 

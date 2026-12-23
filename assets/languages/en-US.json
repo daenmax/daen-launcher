@@ -760,5 +760,7 @@
   "Tools.Enc.ErrGcmShort": "GCM ciphertext is too short",
   "Tools.Enc.ErrGcmTag": "GCM verification failed: ciphertext, key or IV is incorrect",
   "Tools.Ts.ErrRange": "Timestamp out of range",
-  "Tools.Ts.ErrParse": "Unable to parse time"
+  "Tools.Ts.ErrParse": "Unable to parse time",
+  "Settings.Backdrop.MicaAlt": "Mica Alt",
+  "Settings.Backdrop.Solid": "Solid"
 }

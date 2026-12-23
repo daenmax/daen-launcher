@@ -252,9 +252,19 @@ impl Render for ClipboardWindow {
             .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx));
 
-        let mut body = div().flex().flex_col().gap(px(6.)).flex_1().min_h(px(0.)).p(px(10.));
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_h(px(0.))
+            .m(px(8.))
+            .rounded(px(8.))
+            .bg(ui::paper_bg(cx))
+            .p(px(10.));
         // 标签
         let mut tabs = div().flex().flex_row().gap(px(4.));
         for (archives, key) in [(false, "Clipboard.Tab.Records"), (true, "Clipboard.Tab.Archives")] {

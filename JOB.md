@@ -1,5 +1,28 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-23 第七十轮：参照 Arke 复刻 4 种背景材质与自然亚克力）
+
+### 本轮改动
+- **4 种窗口材质**：严格参考 `D:\code\temp\Arke-main`（`crates/ui/src/theme.rs`、`workspace/look.rs`、`workspace/grain.rs`）。
+  - `BackdropKind` 新增 `MicaAlt`、`Solid`；保留旧数据 `Acrylic`/`Mica` 兼容。
+  - DWM `DWMWA_SYSTEMBACKDROP_TYPE` 映射：Mica=2、MicaAlt=4、Acrylic=3、Solid=1（`DWMSBT_AUTO`/无模糊），同时保留沉浸式深色模式与圆角设置。
+  - 设置 → 外观 → 窗口材质下拉提供 4 项：Mica / Mica Alt / 亚克力（半透明）/ 纯色（中英语言键已补齐）。
+- **Arke 分层透明度与防色带**：`src/ui/mod.rs` 复刻 Arke 调色：
+  - frame（侧栏/标题栏）：浅色 `#f3f3f3` 35%、深色 `#101012` 50%；Acrylic 额外覆盖 20%。
+  - paper（内容纸面）：浅色 `#ffffff` 70%、深色 `#1e1f22` 45%；Acrylic 额外覆盖 42%。
+  - card `layer_bg`（浅色 80% 白 / 深色 4.5% 白）、overlay 菜单不透明、wash/stroke/hover 等均按 Arke 公式。
+  - 复刻 512×512 颗粒瓦片 `canvas` 图层，打破模糊壁纸渐变造成的色带；Solid 不绘制颗粒。
+- **窗口初始背景修正**：半透明材质创建窗口时使用 `WindowBackgroundAppearance::MicaBackdrop`（Solid 用 Opaque），让 GPUI D3D 渲染器以 alpha=0 清屏；Acrylic 因 gpui 0.3 公开枚举没有 `AcrylicBackdrop`，先设 MicaBackdrop 再由 DWM 属性设为 3（DWMSBT_TRANSIENTWINDOW）。
+- **应用范围**：主窗口、设置窗口、待办、随手记、剪贴板、常用工具、壁纸窗口全部在根节点加入 `frame_layer`，内容区域使用 `paper_bg` 纸面分层；设置/工具卡片使用 `layer_bg`。
+- **验证**：实机逐一切换 4 种材质并读取 DWM 属性 → Mica=2、MicaAlt=4、Acrylic=3、Solid=1；旧配置已恢复为 `Backdrop=Acrylic`。Acrylic 下侧栏/纸面可自然透出模糊桌面与色调，Solid 为不透明纯色；`cargo test` 5 passed / 7 ignored；`build.bat` 发布构建成功并冒烟启动，`build/DaenLauncher.exe` 约 34.9MB，DWM 属性=3。
+
+### 关键决策 / 踩坑
+- 不能用 `BackdropService` 的 `SetWindowCompositionAttribute` SWA 伪亚克力：会乳白不自然，且和透明 swapchain/DWM SystemBackdrop 冲突；改用 Windows 11 真正 DWM SystemBackdrop（Acrylic=3）。
+- gpui 0.3 的 `set_background_appearance(AcrylicBackdrop)` 不存在：用 MicaBackdrop 触发透明清屏 + 手工 DWM 3；切到 Solid 时 `set_background_appearance(Opaque)` 正常清除 backdrop。
+- `build/data/language` 旧文件会覆盖内置翻译；`i18n::ensure_builtin_released()` 启动时按内容差异覆盖，所以新材质标签会立即生效。
+- 仍保留 `build/data` 不被清理；调试临时 exe 与截图已归档到 `.trash`。
+- 版本保持 `2.0.0`（未改版本号，无需新增 updateLog）。
+
 ## 最新变更（2026-12-23 第六十九轮：严格参考 Argus 修复 UI/拖拽/亚克力/数据）
 
 ### 项目理解补充

@@ -38,10 +38,97 @@ fn solid_rgba(v: u32) -> Hsla {
     Hsla::from(rgba(v))
 }
 
-/// 参照 Argus fluent 半透明表面体系：窗口根背景透明，让 DWM 亚克力/云母透出来；
-/// 卡片/控件使用低透明度白色或黑色叠加层，深浅色都保持清晰对比。
+use crate::models::BackdropKind;
+
+// Arke 的 4 种背景材质：Mica / Mica Alt / Acrylic / Solid。
+// 以下 frame/paper/card/overlay 的底色与透明度均按 Arke `crates/ui/src/theme.rs` 复刻：
+//   frame  = 侧栏/标题栏：浅色 Mica 0.35、深色 0.5；Acrylic 再覆盖 20% 的剩余透出
+//   paper  = 内容纸面：浅色 0.70、深色 0.45；Acrylic 再覆盖 42% 的剩余透出
+//   card   = 浅色 80% 白 / 深色 4.5% 白
+//   solid  = 完全不透明（浅色 #f3f3f3 / 深色 #101012 的 ground）
+const GROUND_LIGHT: u32 = 0xf3f3f3;
+const GROUND_DARK: u32 = 0x101012;
+const SURFACE_LIGHT: u32 = 0xfbfbfb;
+const SURFACE_DARK: u32 = 0x18191b;
+const OVERLAY_LIGHT: u32 = 0xffffff;
+const OVERLAY_DARK: u32 = 0x222326;
+const MICA_PAPER_LIGHT: u32 = 0xffffff;
+const MICA_PAPER_DARK: u32 = 0x1e1f22;
+const PAPER_OVER_MICA_LIGHT: f32 = 0.70;
+const PAPER_OVER_MICA_DARK: f32 = 0.45;
+const FRAME_OVER_MICA_LIGHT: f32 = 0.35;
+const FRAME_OVER_MICA_DARK: f32 = 0.50;
+const ACRYLIC_FRAME_COVER: f32 = 0.20;
+const ACRYLIC_PAPER_COVER: f32 = 0.42;
+
 pub fn is_dark(cx: &App) -> bool {
     cx.theme().mode == ThemeMode::Dark
+}
+
+/// 当前设置的窗口材质（未初始化 Host 时与 C# 默认一致：亚克力）。
+pub fn material(cx: &App) -> BackdropKind {
+    crate::state::try_host()
+        .map(|h| h.settings_snapshot().backdrop)
+        .unwrap_or(BackdropKind::Acrylic)
+}
+
+pub fn is_translucent(cx: &App) -> bool {
+    material(cx) != BackdropKind::Solid
+}
+
+fn over_material(cx: &App, mica_alpha: f32, cover: f32) -> f32 {
+    if material(cx) == BackdropKind::Acrylic {
+        mica_alpha + (1.0 - mica_alpha) * cover
+    } else {
+        mica_alpha
+    }
+}
+
+fn rgba_alpha(rgb: u32, alpha: f32) -> Rgba {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    rgba((rgb << 8) | a)
+}
+
+/// 侧栏/标题栏的底色（含材质对应的透明度）。
+pub fn frame_color(cx: &App) -> Rgba {
+    let dark = is_dark(cx);
+    let base = if dark { GROUND_DARK } else { GROUND_LIGHT };
+    if !is_translucent(cx) {
+        return rgba_alpha(base, 1.0);
+    }
+    let mica_alpha = if dark { FRAME_OVER_MICA_DARK } else { FRAME_OVER_MICA_LIGHT };
+    rgba_alpha(base, over_material(cx, mica_alpha, ACRYLIC_FRAME_COVER))
+}
+
+/// 内容纸面（列表/编辑区域）的底色（含材质对应的透明度）。
+pub fn paper_color(cx: &App) -> Rgba {
+    let dark = is_dark(cx);
+    if !is_translucent(cx) {
+        let surface = if dark { SURFACE_DARK } else { SURFACE_LIGHT };
+        return rgba_alpha(surface, 1.0);
+    }
+    let base = if dark { MICA_PAPER_DARK } else { MICA_PAPER_LIGHT };
+    let mica_alpha = if dark { PAPER_OVER_MICA_DARK } else { PAPER_OVER_MICA_LIGHT };
+    rgba_alpha(base, over_material(cx, mica_alpha, ACRYLIC_PAPER_COVER))
+}
+
+pub fn frame_bg(cx: &App) -> Hsla {
+    Hsla::from(frame_color(cx))
+}
+
+pub fn paper_bg(cx: &App) -> Hsla {
+    Hsla::from(paper_color(cx))
+}
+
+/// 窗口根背景：半透明材质下透明（由 frame_layer 的 grain 画布绘制底色），Solid 用不透明 ground。
+pub fn window_bg(cx: &App) -> Hsla {
+    if is_translucent(cx) {
+        solid_rgba(0x00000000)
+    } else if is_dark(cx) {
+        solid_rgba((GROUND_DARK << 8) | 0xff)
+    } else {
+        solid_rgba((GROUND_LIGHT << 8) | 0xff)
+    }
 }
 
 pub fn accent_color(cx: &App) -> Hsla {
@@ -52,44 +139,50 @@ pub fn on_accent(cx: &App) -> Hsla {
     if is_dark(cx) { solid_rgba(0x00213bff) } else { solid_rgba(0xffffffff) }
 }
 
-pub fn window_bg(_cx: &App) -> Hsla {
-    solid_rgba(0x00000000)
-}
-
+/// Arke `theme::card()`：浅色 80% 白，深色 4.5% 白。
 pub fn layer_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff0d) } else { solid_rgba(0xffffff8c) }
+    if is_dark(cx) { solid_rgba(0xffffff0b) } else { solid_rgba(0xffffffcc) }
 }
 
+/// 选中/强调表面：使用 paper 层（与 Arke `here_fill()` 一致）。
 pub fn layer_strong(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff1a) } else { solid_rgba(0xffffffc7) }
+    paper_bg(cx)
 }
 
+/// Arke `wash()`：ink 4.5% 的控件底色。
 pub fn control_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff0f) } else { solid_rgba(0xffffffb8) }
+    if is_dark(cx) { solid_rgba(0xcdd0d50b) } else { solid_rgba(0x1b1b1b0b) }
 }
 
 pub fn hover_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff0c) } else { solid_rgba(0x0000000a) }
+    if is_dark(cx) { solid_rgba(0xffffff0b) } else { solid_rgba(0x0000000b) }
 }
 
 pub fn hover_strong_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff14) } else { solid_rgba(0x0000000f) }
+    if is_dark(cx) { solid_rgba(0xffffff14) } else { solid_rgba(0x00000014) }
 }
 
 pub fn press_bg(cx: &App) -> Hsla {
     if is_dark(cx) { solid_rgba(0xffffff08) } else { solid_rgba(0x00000012) }
 }
 
+/// Arke `line()`：ink 10%（浅色）/ 8%（深色）。
 pub fn stroke_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff12) } else { solid_rgba(0x00000013) }
+    if is_dark(cx) { solid_rgba(0xcdd0d514) } else { solid_rgba(0x1b1b1b1a) }
 }
 
+/// Arke `line_strong()`：ink 22%（浅色）/ 16%（深色）。
 pub fn stroke_strong_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0xffffff20) } else { solid_rgba(0x00000024) }
+    if is_dark(cx) { solid_rgba(0xcdd0d529) } else { solid_rgba(0x1b1b1b38) }
 }
 
+/// Arke `overlay()`：浅色纯白，深色 #222326（菜单/弹窗/下拉框不透明，浮在材质之上）。
 pub fn flyout_bg(cx: &App) -> Hsla {
-    if is_dark(cx) { solid_rgba(0x282930f2) } else { solid_rgba(0xfafafce8) }
+    if is_dark(cx) {
+        solid_rgba((OVERLAY_DARK << 8) | 0xff)
+    } else {
+        solid_rgba((OVERLAY_LIGHT << 8) | 0xff)
+    }
 }
 
 pub fn text_muted(cx: &App) -> Hsla {
@@ -106,6 +199,115 @@ pub fn danger_color(cx: &App) -> Hsla {
 
 pub fn on_danger(_cx: &App) -> Hsla {
     solid_rgba(0xffffffff)
+}
+
+// ===== Arke 风格 frame 颗粒层（`workspace/grain.rs` 复刻）=====
+//
+// Mica/Acrylic 下 frame 是一层半透明纯色，露出模糊桌面的渐变色阶，平滑壁纸上会出现色带。
+// 用 512×512 的白噪声瓦片覆盖整个窗口：四分之一像素亮一档、四分之一暗一档（约 1 个色阶），
+// 平均颜色与 opacity 保持 frame 的值，打散色带。
+
+const GRAIN_TILE: u32 = 512;
+
+thread_local! {
+    static GRAIN_TILE_CACHE: std::cell::RefCell<Option<(u32, Arc<RenderImage>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 半透明材质下的窗口底层 frame + 颗粒；Solid 时返回 None（根背景已经是纯色）。
+pub fn frame_layer(cx: &App) -> Option<AnyElement> {
+    if !is_translucent(cx) {
+        return None;
+    }
+    let color = frame_color(cx);
+    Some(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _cx| paint_grain(bounds, color, window),
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+fn paint_grain(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    let Some(tile) = grain_tile_for(color) else {
+        window.paint_quad(fill(bounds, color));
+        return;
+    };
+    let side = px(GRAIN_TILE as f32 / window.scale_factor());
+    let mut y = bounds.top();
+    while y < bounds.bottom() {
+        let mut x = bounds.left();
+        while x < bounds.right() {
+            let at = Bounds::new(point(x, y), size(side, side));
+            let drawn = window
+                .paint_image(bounds, at, Corners::default(), Arc::clone(&tile), 0, false)
+                .is_ok();
+            if !drawn {
+                window.paint_quad(fill(bounds, color));
+                return;
+            }
+            x += side;
+        }
+        y += side;
+    }
+}
+
+fn pack_rgba(color: Rgba) -> u32 {
+    let c = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (c(color.r) << 24) | (c(color.g) << 16) | (c(color.b) << 8) | c(color.a)
+}
+
+fn grain_tile_for(color: Rgba) -> Option<Arc<RenderImage>> {
+    let key = pack_rgba(color);
+    GRAIN_TILE_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((made_for, tile)) = slot.as_ref()
+            && *made_for == key
+        {
+            return Some(Arc::clone(tile));
+        }
+        let tile = Arc::new(make_grain_tile(color)?);
+        *slot = Some((key, Arc::clone(&tile)));
+        Some(tile)
+    })
+}
+
+fn make_grain_tile(color: Rgba) -> Option<RenderImage> {
+    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    let alpha = channel(color.a);
+    let step = (1.0 / color.a.max(0.2)).round().clamp(1., 3.) as i16;
+    let base = [channel(color.b), channel(color.g), channel(color.r)];
+    let mut bytes = Vec::with_capacity((GRAIN_TILE * GRAIN_TILE * 4) as usize);
+    for y in 0..GRAIN_TILE {
+        for x in 0..GRAIN_TILE {
+            let shift = match grain_noise(x, y) & 3 {
+                0 => -step,
+                3 => step,
+                _ => 0,
+            };
+            for c in base {
+                bytes.push((i16::from(c) + shift).clamp(0, 255) as u8);
+            }
+            bytes.push(alpha);
+        }
+    }
+    let buffer = image::RgbaImage::from_raw(GRAIN_TILE, GRAIN_TILE, bytes)?;
+    Some(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
+fn grain_noise(x: u32, y: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    h
 }
 
 pub fn logo_image(size: u32) -> Arc<Image> {
@@ -151,9 +353,9 @@ pub fn png_image(bytes: &[u8]) -> Arc<Image> {
     })
 }
 
-/// 按设置应用主题与窗口材质（参考 Argus + WinUI BackdropService）：
-/// 亚克力用 DWM DWMSBT_TRANSIENTWINDOW(3)，云母用 DWMSBT_MAINWINDOW(2)；
-/// Windows 10 不支持 DWM SystemBackdrop 时回退 GPUI Blurred 兼容亚克力。
+/// 按设置应用主题与窗口材质（严格参照 Arke `workspace/look.rs` + `ui/theme.rs`）：
+/// - Windows 11 22H2+：Mica=DWM 2、MicaAlt=DWM 4、Acrylic=DWM 3、Solid=DWM 1/Opaque。
+/// - Windows 10（不支持 DWM SystemBackdrop）：Solid 保持不透明，其余回退 GPUI Blurred 亚克力。
 pub fn apply_theme_and_backdrop(window: &mut Window, cx: &mut App) {
     let settings = crate::state::try_host()
         .map(|h| h.settings_snapshot())
@@ -168,21 +370,40 @@ pub fn apply_theme_and_backdrop(window: &mut Window, cx: &mut App) {
         Some(window),
         cx,
     );
-    let acrylic = settings.backdrop == crate::models::BackdropKind::Acrylic;
+    let material = settings.backdrop;
     let hwnd = crate::platform::hwnd_of(window);
-    let dwm_ok = hwnd
-        .map(|hwnd| crate::platform::apply_window_backdrop(hwnd, acrylic, dark))
-        .unwrap_or(false);
-    if acrylic {
-        // 参照 WinUI DesktopAcrylicController 的效果：关闭 DWM backdrop，
-        // 使用 GPUI 的 Blurred → SetWindowCompositionAttribute(ACRYLICBLURBEHIND)，
-        // 在透明根表面下产生真正的模糊亚克力（不是仅透明）。
-        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-    } else if dwm_ok {
-        window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+    let system_backdrop = crate::platform::supports_system_backdrop();
+    if system_backdrop {
+        match material {
+            BackdropKind::Solid => {
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            }
+            BackdropKind::Mica => {
+                window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+            }
+            BackdropKind::MicaAlt => {
+                window.set_background_appearance(WindowBackgroundAppearance::MicaAltBackdrop);
+            }
+            BackdropKind::Acrylic => {
+                // gpui 0.3 公开版没有 AcrylicBackdrop 枚举；先用 MicaBackdrop 让渲染器清屏
+                // alpha=0，再由 DWM SystemBackdrop 设为 DWMSBT_TRANSIENTWINDOW(3)。
+                window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+            }
+        }
+        if let Some(hwnd) = hwnd {
+            crate::platform::apply_window_backdrop(hwnd, material, dark);
+        }
+    } else if material == BackdropKind::Solid {
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        if let Some(hwnd) = hwnd {
+            crate::platform::apply_window_backdrop(hwnd, material, dark);
+        }
     } else {
-        // 旧版 Windows（< 22621）：Mica 不支持时按 C# 版回退亚克力
+        // Win10 无 DWM SystemBackdrop：参照 C# BackdropService 回退亚克力糊化
         window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        if let Some(hwnd) = hwnd {
+            crate::platform::apply_window_backdrop(hwnd, material, dark);
+        }
     }
     if let Some(hwnd) = hwnd {
         crate::platform::apply_app_icon(hwnd);

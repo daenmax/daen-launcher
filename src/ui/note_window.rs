@@ -343,6 +343,7 @@ impl Render for NoteWindow {
                     cx.notify();
                 }
             }))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx));
 
         // 左侧笔记列表
@@ -469,7 +470,17 @@ impl Render for NoteWindow {
             .child(div().w(px(1.)).h_full().bg(colors.border));
 
         // 右侧编辑器
-        let mut editor = div().flex().flex_col().gap(px(6.)).flex_1().min_w(px(0.)).p(px(10.));
+        let mut editor = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_w(px(0.))
+            .my(px(8.))
+            .mr(px(8.))
+            .rounded(px(8.))
+            .bg(ui::paper_bg(cx))
+            .p(px(10.));
         if selected_note.is_none() {
             editor = editor.child(
                 div()

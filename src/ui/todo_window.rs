@@ -405,9 +405,20 @@ impl Render for TodoWindow {
             .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx));
 
-        let mut body = div().id("todo-body").flex().flex_col().gap(px(6.)).flex_1().min_h(px(0.)).p(px(12.));
+        let mut body = div()
+            .id("todo-body")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_h(px(0.))
+            .m(px(8.))
+            .rounded(px(8.))
+            .bg(ui::paper_bg(cx))
+            .p(px(12.));
         // 云同步错误条
         if let Some(err) = &sync_error {
             if !self.error_dismissed {

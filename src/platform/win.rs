@@ -41,17 +41,45 @@ pub fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
-/// 设置 Windows 11 DWM SystemBackdrop：Mica 使用 DWMSBT_MAINWINDOW(2)；
-/// Acrylic 需关闭 DWM SystemBackdrop(1)，改由 GPUI `Blurred` 的
-/// SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) 提供带模糊的亚克力
-/// （在 Win11 24H2+ 上 DWMSBT_TRANSIENTWINDOW 在透明 swapchain 窗口上只透明不模糊）。
-/// 同时设置沉浸式深色模式与圆角；Windows 10 上 DWM 属性失败返回 false。
-pub fn apply_window_backdrop(hwnd: HWND, acrylic: bool, dark: bool) -> bool {
-    use windows::Win32::{
-        Graphics::Dwm::{
-            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
-        },
+/// 是否支持 DWM SystemBackdrop（Windows 11 22H2 / build 22621，参照 Arke 的 supports_system_backdrop）。
+pub fn supports_system_backdrop() -> bool {
+    os_build().is_some_and(|build| build >= 22621)
+}
+
+/// 读取真实系统 build（RtlGetVersion 不受兼容性清单影响）。
+fn os_build() -> Option<u32> {
+    use std::sync::OnceLock;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
+    BUILD
+        .get_or_init(|| {
+            #[link(name = "ntdll")]
+            unsafe extern "system" {
+                fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> windows::Win32::Foundation::NTSTATUS;
+            }
+            let mut info = OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            let status = unsafe { RtlGetVersion(&mut info) };
+            status.ok().ok().map(|_| info.dwBuildNumber)
+        })
+        .to_owned()
+}
+
+/// 按 Arke 的 Material 应用 Windows 11 DWM SystemBackdrop：
+/// Mica=DWMSBT_MAINWINDOW(2)、MicaAlt=DWMSBT_TABBEDWINDOW(4)、
+/// Acrylic=DWMSBT_TRANSIENTWINDOW(3)、Solid=DWMSBT_NONE(1)。
+/// 同时设置沉浸式深色模式与圆角；Windows 10 上返回 false。
+pub fn apply_window_backdrop(
+    hwnd: HWND,
+    material: crate::models::BackdropKind,
+    dark: bool,
+) -> bool {
+    use crate::models::BackdropKind;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
     };
     unsafe {
         let dark_value = windows_core::BOOL(i32::from(dark));
@@ -69,7 +97,15 @@ pub fn apply_window_backdrop(hwnd: HWND, acrylic: bool, dark: bool) -> bool {
             &corner as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
         );
-        let backdrop: u32 = if acrylic { 1 } else { 2 };
+        if !supports_system_backdrop() {
+            return false;
+        }
+        let backdrop: u32 = match material {
+            BackdropKind::Mica => 2,
+            BackdropKind::MicaAlt => 4,
+            BackdropKind::Acrylic => 3,
+            BackdropKind::Solid => 1,
+        };
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,

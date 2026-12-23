@@ -45,13 +45,28 @@ pub fn get_hwnd(kind: WindowKind) -> Option<HWND> {
 }
 
 fn window_options() -> WindowOptions {
+    // 参照 Arke：创建窗口时直接使用 MicaBackdrop（渲染器清屏 alpha=0，DWM 接管材质），
+    // 不能先用 Transparent（会留下 SetWindowCompositionAttribute 透明状态，导致 DWM
+    // Mica/Acrylic 不生效）。Solid 或旧系统使用 Opaque，之后由 apply_theme_and_backdrop
+    // 根据设置切换。
+    let material = settings_for_window().backdrop;
+    let translucent_start = material != BackdropKind::Solid;
+    let window_background = if translucent_start {
+        if platform::supports_system_backdrop() {
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
+    } else {
+        WindowBackgroundAppearance::Opaque
+    };
     WindowOptions {
         titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
         focus: true,
         show: false,
         is_resizable: true,
         is_minimizable: true,
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background,
         ..Default::default()
     }
 }

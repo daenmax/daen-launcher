@@ -252,8 +252,8 @@ impl Render for WallpaperWindow {
             .rounded(px(12.))
             .overflow_hidden()
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box)
+            .border_color(ui::stroke_bg(cx))
+            .bg(ui::paper_bg(cx))
             .relative();
         if let Some(image) = &self.image {
             card = card.child(
@@ -362,6 +362,7 @@ impl Render for WallpaperWindow {
             .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, _cx| this.on_key_down(event)))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx))
             .child(div().flex_1().min_h(px(0.)).p(px(16.)).flex().flex_col().child(card))
     }

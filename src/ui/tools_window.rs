@@ -2193,7 +2193,20 @@ impl Render for ToolsWindow {
             );
         }
 
-        let mut center = div().id("tool-center").flex().flex_col().gap(px(6.)).flex_1().min_w(px(0.)).h_full().overflow_y_scroll().p(px(12.));
+        let mut center = div()
+            .id("tool-center")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .my(px(8.))
+            .mr(px(8.))
+            .rounded(px(8.))
+            .bg(ui::paper_bg(cx))
+            .overflow_y_scroll()
+            .p(px(12.));
         let dialogs = self.render_dialogs(cx);
         let tool_page = self.render_tool_page(cx);
         center = center.child(dialogs).child(tool_page);
@@ -2223,6 +2236,7 @@ impl Render for ToolsWindow {
                     cx.notify();
                 }
             }))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx))
             .child(
                 div()

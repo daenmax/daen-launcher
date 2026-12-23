@@ -1142,11 +1142,19 @@ impl SettingsWindow {
         let backdrop_row = Self::options_row(
             "backdrop",
             vec![
-                (t("Settings.Backdrop.Acrylic"), s.backdrop == BackdropKind::Acrylic),
                 (t("Settings.Backdrop.Mica"), s.backdrop == BackdropKind::Mica),
+                (t("Settings.Backdrop.MicaAlt"), s.backdrop == BackdropKind::MicaAlt),
+                (t("Settings.Backdrop.Acrylic"), s.backdrop == BackdropKind::Acrylic),
+                (t("Settings.Backdrop.Solid"), s.backdrop == BackdropKind::Solid),
             ],
             |this, idx, cx| {
-                this.host.update_settings(|st| st.backdrop = if idx == 0 { BackdropKind::Acrylic } else { BackdropKind::Mica });
+                let material = match idx {
+                    0 => BackdropKind::Mica,
+                    1 => BackdropKind::MicaAlt,
+                    2 => BackdropKind::Acrylic,
+                    _ => BackdropKind::Solid,
+                };
+                this.host.update_settings(|st| st.backdrop = material);
                 cx.notify();
             },
             cx,
@@ -2521,6 +2529,10 @@ impl Render for SettingsWindow {
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .my(px(8.))
+            .mr(px(8.))
+            .rounded(px(8.))
+            .bg(ui::paper_bg(cx))
             .overflow_y_scroll()
             .p(px(16.))
             .child(self.render_page(cx));
@@ -2536,6 +2548,7 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key_down(event, cx);
             }))
+            .children(ui::frame_layer(cx))
             .child(ui::title_bar(&self.title(), ui::TitleButtons::Full, cx))
             .child(
                 div()

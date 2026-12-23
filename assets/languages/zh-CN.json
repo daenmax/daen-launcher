@@ -116,8 +116,8 @@
   "Settings.Theme.Dark": "深色",
   "Settings.Backdrop": "窗口材质",
   "Settings.Backdrop.Sub": "个性化你的软件",
-  "Settings.Backdrop.Acrylic": "亚克力",
-  "Settings.Backdrop.Mica": "云母",
+  "Settings.Backdrop.Acrylic": "亚克力（半透明）",
+  "Settings.Backdrop.Mica": "Mica",
   "Settings.CustomTitle": "软件标题",
   "Settings.CustomTitle.Sub": "自定义软件显示的标题，留空使用默认标题",
   "Data.Item.Config": "软件配置（config、language、icon）",
@@ -760,5 +760,7 @@
   "Tools.Enc.ErrGcmShort": "GCM 密文长度不足",
   "Tools.Enc.ErrGcmTag": "GCM 校验失败，密文或密钥/IV 不正确",
   "Tools.Ts.ErrRange": "时间戳超出范围",
-  "Tools.Ts.ErrParse": "无法解析时间"
+  "Tools.Ts.ErrParse": "无法解析时间",
+  "Settings.Backdrop.MicaAlt": "Mica Alt",
+  "Settings.Backdrop.Solid": "纯色"
 }

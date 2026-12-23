@@ -193,11 +193,15 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// 窗口背景材质（参照 Arke 的 4 种背景质感）。
+/// 旧数据里的 "Acrylic"/"Mica" 保持兼容；新增 "MicaAlt" 与 "Solid"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BackdropKind {
     #[default]
     Acrylic,
     Mica,
+    MicaAlt,
+    Solid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
