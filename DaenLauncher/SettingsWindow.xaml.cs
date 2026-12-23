@@ -28,6 +28,13 @@ public sealed partial class SettingsWindow : Window
         InitializeComponent();
         CurrentInstance = this;
 
+        // 窗口关闭即销毁：清理静态引用和事件订阅，下次打开按需重建
+        Closed += (_, _) =>
+        {
+            if (ReferenceEquals(CurrentInstance, this)) CurrentInstance = null;
+            LocalizationService.LanguageChanged -= ApplyLocalization;
+        };
+
         _hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hWnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
@@ -45,18 +52,9 @@ public sealed partial class SettingsWindow : Window
         SetTitleBar(AppTitleBar);
         _appWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Standard;
 
-        // 关闭 = 隐藏（需求：设置窗口关闭只关闭自己，不影响主窗口）
-        _appWindow.Closing += (_, e) =>
-        {
-            if (!App.IsExiting)
-            {
-                e.Cancel = true;
-                _appWindow.Hide();
-            }
-        };
-
-        // Esc 隐藏窗口（所有窗口统一支持，不需要设置项）
-        WindowKeyHelper.EnableEscapeToHide(RootGrid, () => _appWindow.Hide());
+        // 关闭即销毁窗口（只关闭设置自己，不影响主窗口）；App 的 Closed 回调会清空单例引用
+        // Esc 与关闭按钮一致：直接关闭销毁
+        WindowKeyHelper.EnableEscapeToHide(RootGrid, () => Close());
 
         // 任务栏图标：按尺寸创建句柄后 WM_SETICON
         try

@@ -58,6 +58,12 @@ public sealed partial class ClipboardWindow : Window
     /// <summary>上次渲染时的分类</summary>
     private ClipboardViewTab _renderedTab = ClipboardViewTab.Records;
 
+    // ===== 分批加载（虚拟化）＝ 只给可见区域附近创建 XAML 控件 =====
+    // 307 条记录一次全部创建控件会占用约 50MB WinUI 原生内存；按批追加可大幅降低打开窗口时的峰值。
+    private const int ListBatchSize = 30;
+    private List<ClipboardEntry> _renderedEntries = new();
+    private int _visibleEntryCount;
+
     public ClipboardWindow()
     {
         InitializeComponent();
@@ -73,22 +79,14 @@ public sealed partial class ClipboardWindow : Window
         SetTitleBar(AppTitleBar);
         _appWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
 
-        _appWindow.Closing += (_, e) =>
-        {
-            // 关闭（隐藏/退出）前把窗口位置/尺寸立即落盘
-            SavePositionNow();
-            if (!App.IsExiting)
-            {
-                e.Cancel = true;
-                _appWindow.Hide();
-            }
-        };
+        // 关闭即销毁窗口（释放 WinUI 窗口资源）；位置先落盘，下次打开按需重建
+        _appWindow.Closing += (_, _) => SavePositionNow();
 
-        // Esc 隐藏窗口（与关闭按钮/热键一致：先落盘位置再隐藏）
+        // Esc 与关闭按钮一致：落盘后关闭销毁
         WindowKeyHelper.EnableEscapeToHide(RootGrid, () =>
         {
             SavePositionNow();
-            _appWindow.Hide();
+            Close();
         });
 
         // 记录窗口位置/尺寸（防抖保存；计时器必须先于 Changed 订阅创建）
@@ -133,6 +131,21 @@ public sealed partial class ClipboardWindow : Window
         // 联动：语言切换 / 后台捕获到新记录时刷新列表
         LocalizationService.LanguageChanged += ApplyLocalization;
         _clipboard.DataChanged += OnClipboardDataChanged;
+        ListScroll.ViewChanged += ListScroll_ViewChanged;
+
+        // 窗口销毁时解除静态事件订阅、停表并释放缩略图缓存
+        Closed += (_, _) =>
+        {
+            LocalizationService.LanguageChanged -= ApplyLocalization;
+            _clipboard.DataChanged -= OnClipboardDataChanged;
+            _appWindow.Changed -= AppWindow_Changed;
+            _savePositionTimer.Tick -= SavePositionTimer_Tick;
+            _savePositionTimer.Stop();
+            ListScroll.ViewChanged -= ListScroll_ViewChanged;
+            _imageCache.Clear();
+            _rowCache.Clear();
+            _renderedEntries.Clear();
+        };
     }
 
     private async Task LoadTitleBarIconAsync()
@@ -175,7 +188,8 @@ public sealed partial class ClipboardWindow : Window
         // 最小化的窗口在系统眼里仍然算"可见"：这时按快捷键应该把它还原并置前，而不是把它藏起来
         if (_appWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
-            _appWindow.Hide();
+            SavePositionNow();
+            Close();
         }
         else
         {
@@ -402,6 +416,8 @@ public sealed partial class ClipboardWindow : Window
         _renderedTab = _currentTab;
         PruneRowCache();
         ListPanel.Children.Clear();
+        _renderedEntries = entries.ToList();
+        _visibleEntryCount = 0;
 
         if (entries.Count == 0)
         {
@@ -416,20 +432,42 @@ public sealed partial class ClipboardWindow : Window
         }
         else
         {
-            foreach (var entry in entries)
-            {
-                // 同一个条目在同一分类下只构建一次，之后一直复用
-                var key = CacheKey(entry);
-                if (!_rowCache.TryGetValue(key, out var row))
-                {
-                    row = BuildEntryRow(entry);
-                    _rowCache[key] = row;
-                }
-                ListPanel.Children.Add(row);
-            }
+            // 先只创建首批控件，滚动到接近底部时再追加下一批
+            AppendRowBatch(ListBatchSize);
         }
 
         UpdateFooter(entries);
+    }
+
+    /// <summary>追加一批记录行到列表（同一行对象仍复用 _rowCache）</summary>
+    private void AppendRowBatch(int count)
+    {
+        if (_visibleEntryCount >= _renderedEntries.Count) return;
+        var end = Math.Min(_renderedEntries.Count, _visibleEntryCount + count);
+        for (var i = _visibleEntryCount; i < end; i++)
+        {
+            var entry = _renderedEntries[i];
+            // 同一个条目在同一分类下只构建一次，之后一直复用
+            var key = CacheKey(entry);
+            if (!_rowCache.TryGetValue(key, out var row))
+            {
+                row = BuildEntryRow(entry);
+                _rowCache[key] = row;
+            }
+            ListPanel.Children.Add(row);
+        }
+        _visibleEntryCount = end;
+    }
+
+    /// <summary>滚动接近底部时继续加载下一批，避免一次创建几百个 XAML 控件</summary>
+    private void ListScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_visibleEntryCount >= _renderedEntries.Count) return;
+        if (ListScroll.ScrollableHeight <= 0 ||
+            ListScroll.VerticalOffset >= ListScroll.ScrollableHeight - 240)
+        {
+            AppendRowBatch(ListBatchSize);
+        }
     }
 
     /// <summary>行缓存 key（分类 + 条目 Id：同一条目在记录/归档下的右键菜单不同）</summary>

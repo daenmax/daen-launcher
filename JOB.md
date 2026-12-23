@@ -1059,3 +1059,23 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 ### 文档
 - 新增 `README_EN.md`（README.md 完整英文版），中英文 README 顶部互加语言切换链接。
 - 版本号 `DaenLauncher.csproj` 1.7.1 → **1.7.2**；新增 `updateLog/1.7.2_zh_cn.md`、`updateLog/1.7.2_en_us.md`。
+
+## 最新变更（2026-12-23 第六十八轮：C# 版内存占用优化）
+
+### 背景
+- 用户实测 C# 版：仅启动器 58MB → 打开全部附属功能 165MB → 关闭所有附属功能 163MB。
+- 定位：① 附属窗口关闭只是 `Hide()`，窗口和 XAML 控件树一直留在内存；② 壁纸窗口把 4K 原图直接交给 `BitmapImage` 解码；③ 剪贴板窗口 307 条记录一次性创建全部 XAML 控件（打开剪贴板单独增加约 50MB）；④ 窗口关闭后静态事件（`LocalizationService.LanguageChanged`、`ClipboardService.DataChanged`）和定时器未解除订阅。
+
+### 本轮改动
+- **壁纸预览限制解码尺寸**：`WallpaperWindow.SetImage` 使用 `BitmapImage { DecodePixelWidth = 1440, UriSource = ... }`；桌面壁纸仍用原图，窗口预览不再按 4K 全尺寸解码。
+- **剪贴板列表分批加载**：`ClipboardWindow.xaml` 给 ScrollViewer 命名 `ListScroll`；`RefreshList` 先创建 30 行，`ListScroll_ViewChanged` 滚动接近底部（240px 内）时再追加下一批；仍复用 `_rowCache` / `_imageCache`，原有行缓存与右键/复制行为不变。
+- **附属窗口关闭即销毁**：待办/随手记/剪贴板/常用工具/壁纸/设置的 `Closing` 不再 `e.Cancel=true + Hide()`，Esc 与热键切换隐藏改为 `Close()`；主窗口仍保持隐藏到托盘。`App` 已有的 `Closed` 回调清空单例引用后触发内存回收。
+- **关闭后清理与延迟 GC**：各窗口 `Closed` 解除 `LanguageChanged`、`DataChanged`、`AppWindow.Changed`、`DispatcherTimer.Tick` 等订阅/事件并停表；清空剪贴板图片/行缓存、壁纸 `Source = null`、工具页缓存。`App.CollectClosedWindowMemory` 先把 `Content = null`，再通过 `DispatcherQueuePriority.Low` 延后执行 LOH 压缩 + 完整 `GC.Collect`（避免在 `Closed` 事件栈内 GC 回收不到窗口对象）。
+- 说明：附属窗口关闭后临时 UI 状态（滚动位置、当前标签/输入）会重置，业务数据均落盘不丢；重新打开按需重建。
+- 版本保持 **1.7.2**（未改版本号）。
+
+### 实测（release，Task Manager 同口径 WorkingSetPrivate）
+- 仅启动器约 **57MB**（原 58MB，WinUI3/.NET 运行时基线基本不变）。
+- 打开全部附属功能约 **106MB**（原 165MB，下降约 36%）；剪贴板窗口增量从约 +50MB 降至约 +17MB。
+- 关闭全部附属功能约 **95MB**（原 163MB，下降约 42%）。
+- 说明：关闭后仍高于基线是 WinUI3/XAML 与 .NET 原生缓存/堆保留所致，应用层无法完全归还；但已比旧版明显降低。`dotnet build -c Release` 0 错误；冒烟测试剪贴板/壁纸窗口打开、关闭及热键重建正常。

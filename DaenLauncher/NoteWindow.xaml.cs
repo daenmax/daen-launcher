@@ -73,26 +73,21 @@ public sealed partial class NoteWindow : Window
         SetTitleBar(AppTitleBar);
         appWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Standard;
 
-        appWindow.Closing += (_, e) =>
+        // 关闭即销毁窗口（释放 WinUI 窗口资源）；先落盘编辑内容、位置和尺寸
+        appWindow.Closing += (_, _) =>
         {
-            // 关闭（隐藏/退出）前把待保存的内容落盘/推送，窗口位置和大小立即落盘
             SaveOnClose();
             SavePositionNow();
             SaveSizeNow();
-            if (!App.IsExiting)
-            {
-                e.Cancel = true;
-                appWindow.Hide();
-            }
         };
 
-        // Esc 隐藏窗口（与关闭按钮/热键一致：先落盘编辑内容、位置、尺寸再隐藏）
+        // Esc 与关闭按钮一致：落盘后关闭销毁
         WindowKeyHelper.EnableEscapeToHide(RootGrid, () =>
         {
             SaveOnClose();
             SavePositionNow();
             SaveSizeNow();
-            appWindow.Hide();
+            Close();
         });
 
         // 记录窗口位置（拖动/移动后防抖保存，"上次位置"显示策略用）
@@ -140,6 +135,20 @@ public sealed partial class NoteWindow : Window
         RebuildNoteList();
 
         LocalizationService.LanguageChanged += ApplyLocalization;
+
+        // 窗口销毁时解除订阅/停表，避免旧窗口被静态事件持有
+        Closed += (_, _) =>
+        {
+            LocalizationService.LanguageChanged -= ApplyLocalization;
+            AppWindow.Changed -= AppWindow_Changed;
+            this.SizeChanged -= NoteWindow_SizeChanged;
+            _saveSizeTimer.Tick -= SaveSizeTimer_Tick;
+            _savePositionTimer.Tick -= SavePositionTimer_Tick;
+            _saveTextTimer.Tick -= SaveTextTimer_Tick;
+            _saveSizeTimer.Stop();
+            _savePositionTimer.Stop();
+            _saveTextTimer.Stop();
+        };
     }
 
     private async Task LoadTitleBarIconAsync()
@@ -190,7 +199,7 @@ public sealed partial class NoteWindow : Window
             SaveOnClose();
             SavePositionNow();
             SaveSizeNow();
-            AppWindow.Hide();
+            Close();
         }
         else
         {

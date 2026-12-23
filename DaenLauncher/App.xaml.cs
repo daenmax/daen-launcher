@@ -1,3 +1,4 @@
+using System.Runtime;
 using DaenLauncher.Models;
 using DaenLauncher.Services;
 using DaenLauncher.Views;
@@ -41,6 +42,27 @@ public partial class App : Application
     private ClipboardWindow? _clipboardWindow;
     private ToolsWindow? _toolsWindow;
     private WallpaperWindow? _wallpaperWindow;
+
+    /// <summary>窗口关闭后主动回收托管/原生资源（WinUI 窗口对象不会立刻被 GC，
+    /// 不主动回收的话关闭附属窗口后内存仍停留在高位）。</summary>
+    private static void CollectClosedWindowMemory(Window? closedWindow = null)
+    {
+        // 断开窗口内容树，帮助 WinUI/XAML 释放视觉树
+        if (closedWindow != null)
+        {
+            try { closedWindow.Content = null; } catch { /* 已销毁时忽略 */ }
+        }
+        // 不要在当前 Closed 事件栈里直接 GC（sender/窗口仍被事件参数引用，回收不了）；
+        // 投递到 UI 队列低优先级，等事件返回、窗口引用清空后再做大对象堆压缩 + 完整回收。
+        UiDispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        });
+    }
 
     public App()
     {
@@ -206,7 +228,11 @@ public partial class App : Application
         if (_settingsWindow == null)
         {
             _settingsWindow = new SettingsWindow();
-            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            _settingsWindow.Closed += (sender, _) =>
+            {
+                _settingsWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _settingsWindow.ActivateAndBringToFront();
     }
@@ -224,7 +250,11 @@ public partial class App : Application
         if (_todoWindow == null)
         {
             _todoWindow = new TodoWindow();
-            _todoWindow.Closed += (_, _) => _todoWindow = null;
+            _todoWindow.Closed += (sender, _) =>
+            {
+                _todoWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _todoWindow.ActivateAndBringToFront();
     }
@@ -246,7 +276,11 @@ public partial class App : Application
         if (_noteWindow == null)
         {
             _noteWindow = new NoteWindow();
-            _noteWindow.Closed += (_, _) => _noteWindow = null;
+            _noteWindow.Closed += (sender, _) =>
+            {
+                _noteWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _noteWindow.ActivateAndBringToFront();
     }
@@ -286,7 +320,11 @@ public partial class App : Application
         if (_clipboardWindow == null)
         {
             _clipboardWindow = new ClipboardWindow();
-            _clipboardWindow.Closed += (_, _) => _clipboardWindow = null;
+            _clipboardWindow.Closed += (sender, _) =>
+            {
+                _clipboardWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _clipboardWindow.ActivateAndBringToFront();
     }
@@ -320,7 +358,11 @@ public partial class App : Application
         if (_toolsWindow == null)
         {
             _toolsWindow = new ToolsWindow();
-            _toolsWindow.Closed += (_, _) => _toolsWindow = null;
+            _toolsWindow.Closed += (sender, _) =>
+            {
+                _toolsWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _toolsWindow.ActivateAndBringToFront();
     }
@@ -348,7 +390,11 @@ public partial class App : Application
         if (_wallpaperWindow == null)
         {
             _wallpaperWindow = new WallpaperWindow();
-            _wallpaperWindow.Closed += (_, _) => _wallpaperWindow = null;
+            _wallpaperWindow.Closed += (sender, _) =>
+            {
+                _wallpaperWindow = null;
+                CollectClosedWindowMemory(sender as Window);
+            };
         }
         _wallpaperWindow.ActivateAndBringToFront();
     }

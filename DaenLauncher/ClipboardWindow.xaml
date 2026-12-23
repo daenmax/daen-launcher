@@ -49,7 +49,7 @@
                      Margin="0,0,0,8" />
 
             <!-- 记录列表（行由代码构建，一行一条，最新的在最上） -->
-            <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled"
+            <ScrollViewer x:Name="ListScroll" Grid.Row="2" HorizontalScrollBarVisibility="Disabled"
                           VerticalScrollBarVisibility="Auto">
                 <StackPanel x:Name="ListPanel" Spacing="6" />
             </ScrollViewer>

@@ -70,22 +70,14 @@ public sealed partial class TodoWindow : Window
         SetTitleBar(AppTitleBar);
         _appWindow.TitleBar.PreferredHeightOption = Microsoft.UI.Windowing.TitleBarHeightOption.Standard;
 
-        _appWindow.Closing += (_, e) =>
-        {
-            // 关闭（隐藏/退出）前把窗口位置立即落盘（"上次位置"依赖）
-            SavePositionNow();
-            if (!App.IsExiting)
-            {
-                e.Cancel = true;
-                _appWindow.Hide();
-            }
-        };
+        // 关闭即销毁窗口（释放 WinUI 窗口资源）；位置先落盘，下次打开按需重建
+        _appWindow.Closing += (_, _) => SavePositionNow();
 
-        // Esc 隐藏窗口（与关闭按钮/热键一致：先落盘位置再隐藏）
+        // Esc 与关闭按钮一致：落盘后关闭销毁
         WindowKeyHelper.EnableEscapeToHide(RootGrid, () =>
         {
             SavePositionNow();
-            _appWindow.Hide();
+            Close();
         });
 
         // 记录窗口位置（拖动/移动后防抖保存，"上次位置"显示策略用）
@@ -133,6 +125,15 @@ public sealed partial class TodoWindow : Window
         RefreshList();
 
         LocalizationService.LanguageChanged += ApplyLocalization;
+
+        // 窗口销毁时解除订阅/停表，避免旧窗口被静态事件持有
+        Closed += (_, _) =>
+        {
+            LocalizationService.LanguageChanged -= ApplyLocalization;
+            _appWindow.Changed -= AppWindow_Changed;
+            _savePositionTimer.Tick -= SavePositionTimer_Tick;
+            _savePositionTimer.Stop();
+        };
     }
 
     private async Task LoadTitleBarIconAsync()
@@ -178,7 +179,8 @@ public sealed partial class TodoWindow : Window
         // 最小化的窗口在系统眼里仍然算"可见"：这时按快捷键应该把它还原并置前，而不是把它藏起来
         if (_appWindow.IsVisible && !WindowPositionHelper.IsMinimized(_presenter))
         {
-            _appWindow.Hide();
+            SavePositionNow();
+            Close();
         }
         else
         {
