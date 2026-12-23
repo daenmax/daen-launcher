@@ -1,7 +1,13 @@
 //! 主窗口：分类 / 子分类 / 项目列表 / 搜索 / 右键菜单 / 拖拽 / 对话框。
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
@@ -22,6 +28,11 @@ use crate::{
     state::{AuxWindow, Host, HostEvent, SettingsPage},
     ui,
 };
+
+/// 滚轮每行滚动距离（与 Chromium / Argus 一致：3 行 ≈ 100px）。
+const PANEL_SCROLL_LINE_PX: f32 = 100.0 / 3.0;
+/// 平滑滚动临界阻尼弹簧角频率（Argus 同款 55 rad/s，约 170ms 停稳）。
+const PANEL_SCROLL_SPRING_OMEGA: f32 = 55.0;
 
 #[derive(Clone)]
 struct ItemDrag {
@@ -161,6 +172,19 @@ pub struct MainWindow {
     pending_action: Option<PendingAction>,
     splitter_dragging: bool,
     suppress_click_until: Option<Instant>,
+    // ===== 主面板平滑滚动状态 =====
+    /// 当前绘制偏移（向下为正，单位 px）。
+    panel_scroll_y: f32,
+    /// 弹簧速度（px/s），用于连续滚轮时的平滑衔接。
+    panel_scroll_velocity: f32,
+    /// 目标偏移（向下为正）。
+    panel_scroll_target: f32,
+    /// 是否已有滚动动画循环在运行。
+    panel_scroll_animating: bool,
+    /// 视口高度（由 on_prepaint 实时测量）。
+    panel_scroll_viewport: Rc<Cell<f32>>,
+    /// 内容总高度（由 on_prepaint 实时测量）。
+    panel_scroll_content: Rc<Cell<f32>>,
     emoji_input: Entity<InputState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
@@ -209,6 +233,12 @@ impl MainWindow {
             pending_action: None,
             splitter_dragging: false,
             suppress_click_until: None,
+            panel_scroll_y: 0.0,
+            panel_scroll_velocity: 0.0,
+            panel_scroll_target: 0.0,
+            panel_scroll_animating: false,
+            panel_scroll_viewport: Rc::new(Cell::new(0.0)),
+            panel_scroll_content: Rc::new(Cell::new(0.0)),
             emoji_input,
             focus_handle,
             _subs: subs,
@@ -320,6 +350,167 @@ impl MainWindow {
         });
         self._subs.push(sub);
         entity
+    }
+
+    // ===== 主面板平滑滚动 =====
+
+    /// 当前可滚动的最大距离（内容高度 - 视口高度）。
+    fn panel_scroll_max(&self) -> f32 {
+        (self.panel_scroll_content.get() - self.panel_scroll_viewport.get()).max(0.0)
+    }
+
+    /// 切换分类/子分类后回到顶部。
+    fn reset_panel_scroll(&mut self) {
+        self.panel_scroll_y = 0.0;
+        self.panel_scroll_velocity = 0.0;
+        self.panel_scroll_target = 0.0;
+        self.panel_scroll_content.set(0.0);
+    }
+
+    /// 处理面板滚轮事件：只累计目标位置，由动画循环用临界阻尼弹簧追上，产生平滑滚动。
+    fn on_panel_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = match event.delta {
+            ScrollDelta::Lines(p) => {
+                if p.y != 0.0 {
+                    p.y * PANEL_SCROLL_LINE_PX
+                } else {
+                    p.x * PANEL_SCROLL_LINE_PX
+                }
+            }
+            ScrollDelta::Pixels(p) => {
+                let y = f32::from(p.y);
+                if y != 0.0 {
+                    y
+                } else {
+                    f32::from(p.x)
+                }
+            }
+        };
+        if delta_y == 0.0 {
+            return;
+        }
+        // GPUI 滚轮向上为正，而这里的 panel_scroll_y 向下为正。
+        let max_scroll = self.panel_scroll_max();
+        self.panel_scroll_target =
+            (self.panel_scroll_target - delta_y).clamp(0.0, max_scroll);
+        self.ensure_panel_scroll_animation(window, cx);
+        cx.notify();
+    }
+
+    /// 启动/复用弹簧动画任务：按临界阻尼解析解推进偏移，结束后自动停下。
+    fn ensure_panel_scroll_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel_scroll_animating {
+            return;
+        }
+        self.panel_scroll_animating = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                smol::Timer::after(Duration::from_millis(16)).await;
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().clamp(0.001, 0.05);
+                last = now;
+                let keep = this
+                    .update_in(cx, |this, _window, cx| {
+                        let target = this
+                            .panel_scroll_target
+                            .clamp(0.0, this.panel_scroll_max());
+                        let omega = PANEL_SCROLL_SPRING_OMEGA;
+                        // 临界阻尼弹簧解析解：不会有任何过冲/回弹。
+                        let d = this.panel_scroll_y - target;
+                        let b = this.panel_scroll_velocity + omega * d;
+                        let decay = (-omega * dt).exp();
+                        let new_y = target + (d + b * dt) * decay;
+                        let new_v = (this.panel_scroll_velocity - omega * b * dt) * decay;
+                        if (new_y - target).abs() < 0.35 && new_v.abs() < 4.0 {
+                            this.panel_scroll_y = target;
+                            this.panel_scroll_velocity = 0.0;
+                            this.panel_scroll_animating = false;
+                            cx.notify();
+                            false
+                        } else {
+                            this.panel_scroll_y = new_y;
+                            this.panel_scroll_velocity = new_v;
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 包裹一个可平滑滚动的区域：内部内容绝对定位并按弹簧偏移平移，右侧画细滚动条。
+    fn panel_scroll_view(
+        &self,
+        id: &'static str,
+        content: impl IntoElement + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport_h = self.panel_scroll_viewport.get();
+        let content_h = self.panel_scroll_content.get();
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let y = self.panel_scroll_y.clamp(0.0, max_scroll);
+        let viewport_cell = Rc::clone(&self.panel_scroll_viewport);
+        let content_cell = Rc::clone(&self.panel_scroll_content);
+
+        let scrollbar = (max_scroll > 0.5 && viewport_h > 0.0).then(|| {
+            let track_h = (viewport_h - 16.0).max(1.0);
+            let thumb_h = (track_h * viewport_h / content_h.max(1.0)).clamp(24.0, track_h);
+            let progress = if max_scroll > 0.0 {
+                (y / max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_top = 8.0 + (track_h - thumb_h) * progress;
+            div()
+                .absolute()
+                .right(px(3.))
+                .top(px(thumb_top))
+                .w(px(4.))
+                .h(px(thumb_h))
+                .rounded_full()
+                .bg(ui::text_muted(cx).opacity(0.45))
+                .into_any_element()
+        });
+
+        div()
+            .id(id)
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .on_prepaint(move |bounds, _, _| {
+                viewport_cell.set(f32::from(bounds.size.height));
+            })
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                cx.stop_propagation();
+                this.on_panel_scroll(event, window, cx);
+            }))
+            .child(
+                div()
+                    .id("panel-scroll-content")
+                    .absolute()
+                    .top(px(-y))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .on_prepaint(move |bounds, _, _| {
+                        content_cell.set(f32::from(bounds.size.height));
+                    })
+                    .child(content),
+            )
+            .children(scrollbar)
+            .into_any_element()
     }
 
     fn hide_window(&mut self) {
@@ -731,6 +922,7 @@ impl MainWindow {
                     data.categories.push(cat);
                     self.selected_category = data.categories.len() - 1;
                     self.current_sub = None;
+                    self.reset_panel_scroll();
                 }
                 self.save_data(data);
                 self.ensure_selection();
@@ -920,6 +1112,7 @@ impl MainWindow {
                         data.categories.retain(|c| c.id != cat_id);
                         self.selected_category = 0;
                         self.current_sub = None;
+                        self.reset_panel_scroll();
                         self.save_data(data);
                         self.ensure_selection();
                     }
@@ -1109,30 +1302,38 @@ impl MainWindow {
         sub_id: &str,
         settings: &AppSettings,
         list_mode: bool,
+        button_h: f64,
+        max_text_w: f64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors;
         let icon_size = settings.item_icon_size;
         let text_size = settings.item_text_size;
         let icon_el = self.render_item_icon(item, icon_size);
-        let cell_w = if list_mode {
+        // 平铺模式下按钮宽度 = 格子宽度（含左右间距）减去间距，行内用 gap 留出间距。
+        let button_w = if list_mode {
             0.0
         } else {
-            settings.compute_item_cell_width()
+            (settings.compute_item_cell_width() - settings.item_horizontal_spacing).max(40.0)
         };
-        let max_text_w = if list_mode {
-            9000.0
-        } else {
-            (cell_w - AppSettings::ITEM_BUTTON_CHROME_WIDTH - settings.item_horizontal_spacing - 4.0)
-                .max(20.0) as f32
-        };
+        // 文字块使用确定的宽度 + 最多行数裁切，超出部分显示省略号（对齐 C# MaxLines + CharacterEllipsis）。
+        let max_lines = settings.item_text_max_lines.clamp(1, 3) as usize;
         let text_el = (text_size > 0.0).then(|| {
-            div()
+            let text = div()
+                .w(px(max_text_w as f32))
                 .text_size(px(text_size as f32))
+                .line_height(px(text_size as f32 * 1.35))
                 .text_color(colors.foreground)
-                .max_w(px(max_text_w))
-                .child(item.name.clone())
-                .into_any_element()
+                .text_align(if list_mode {
+                    TextAlign::Left
+                } else {
+                    TextAlign::Center
+                })
+                .line_clamp(max_lines)
+                .text_ellipsis()
+                .overflow_hidden()
+                .child(item.name.clone());
+            text.into_any_element()
         });
         let content = match settings.item_text_position {
             ItemTextPosition::Below => div()
@@ -1181,11 +1382,9 @@ impl MainWindow {
         let item_drop = item.clone();
         let sub_for_drop = sub_id.to_string();
         let activate_double = settings.item_activate_mode == ItemActivateMode::DoubleClick;
-        let h_margin = settings.item_horizontal_spacing / 2.0;
-        let v_margin = settings.item_vertical_spacing / 2.0;
         let align = settings.item_content_alignment;
-        let item_hover_bg = ui::layer_strong(cx);
-        let item_hover_border = ui::stroke_strong_bg(cx);
+        let item_hover_bg = ui::hover_bg(cx);
+        let item_hover_border = ui::stroke_bg(cx);
         let button = div()
             .id(format!("item-{}", item.id))
             .flex()
@@ -1194,17 +1393,17 @@ impl MainWindow {
             .py(px(6.))
             .rounded(px(6.))
             .border_1()
-            .border_color(colors.border.opacity(0.35))
-            .bg(ui::layer_bg(cx))
+            .border_color(transparent_black())
+            .bg(transparent_black())
+            .overflow_hidden()
             .cursor_pointer()
             .hover(move |s| s.bg(item_hover_bg).border_color(item_hover_border))
             .when(list_mode, |d| d.w_full())
-            .when(!list_mode, |d| d.w(px(cell_w as f32)).min_h(px(48.)))
+            .when(!list_mode, |d| d.w(px(button_w as f32)))
+            .h(px(button_h as f32))
             .when(align == ItemHorizontalAlignment::Left, |d| d.justify_start())
             .when(align == ItemHorizontalAlignment::Center, |d| d.justify_center())
             .when(align == ItemHorizontalAlignment::Right, |d| d.justify_end())
-            .mx(px(h_margin as f32))
-            .my(px(v_margin as f32))
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone()).build(window, cx)
             })
@@ -1339,16 +1538,68 @@ impl MainWindow {
             .filter(|id| category.sub_categories.iter().any(|s| &s.id == id))
             .unwrap_or_else(|| category.sub_categories[0].id.clone());
 
-        let render_items = |sub: &LauncherSubCategory, cx: &mut Context<Self>| -> AnyElement {
+        let render_items = |sub: &LauncherSubCategory,
+                            inner_width: f64,
+                            cx: &mut Context<Self>|
+         -> AnyElement {
             let list_mode = settings.item_layout == ItemLayoutMode::List;
-            let cell_width = settings.compute_item_cell_width();
+            let cell_width = settings.compute_item_cell_width().max(40.0);
+            let h_spacing = settings.item_horizontal_spacing.max(0.0);
+            let v_spacing = settings.item_vertical_spacing.max(0.0);
+            let icon_size = settings.item_icon_size.max(0.0);
+            let text_size = settings.item_text_size.max(0.0);
+            let max_lines = settings.item_text_max_lines.clamp(1, 3) as usize;
+            let line_height = (text_size as f32 * 1.35).max(1.0);
+
+            // 文字可用宽度：格子宽度（含左右间距）减去间距与按钮内边距/边框；
+            // 文字在图标左侧/右侧时还要再扣除图标宽度和间距。
+            let icon_extra = match settings.item_text_position {
+                ItemTextPosition::Left | ItemTextPosition::Right if icon_size > 0.0 => {
+                    icon_size + 4.0
+                }
+                _ => 0.0,
+            };
+            let grid_text_w = (cell_width
+                - h_spacing
+                - AppSettings::ITEM_BUTTON_CHROME_WIDTH
+                - icon_extra)
+                .max(20.0);
+            let list_text_w =
+                (inner_width - AppSettings::ITEM_BUTTON_CHROME_WIDTH - icon_extra).max(40.0);
+            let max_text_w = if list_mode { list_text_w } else { grid_text_w };
+
+            // 同一子分类内所有项目使用统一格子高度（对齐 C# UniformWrapPanel），
+            // 这样即使有名字换行，每行的图标和文字也不会上下错位。
+            let max_visual_lines = if text_size <= 0.0 {
+                0
+            } else {
+                sub.items
+                    .iter()
+                    .map(|it| estimate_text_lines(&it.name, max_text_w, text_size, max_lines))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            };
+            let text_block_h = max_visual_lines as f32 * line_height;
+            let content_h = match settings.item_text_position {
+                ItemTextPosition::Below => {
+                    let gap = if icon_size > 0.0 && text_size > 0.0 { 4.0 } else { 0.0 };
+                    icon_size as f32 + gap + text_block_h
+                }
+                ItemTextPosition::Left | ItemTextPosition::Right => {
+                    (icon_size as f32).max(text_block_h)
+                }
+            };
+            let button_h = (content_h + AppSettings::ITEM_BUTTON_CHROME_WIDTH as f32)
+                .max(48.0) as f64;
+
             let sub_id = sub.id.clone();
             let mut container = div()
                 .id(format!("items-{}", sub.id))
                 .flex()
                 .flex_col()
-                .flex_1()
-                .p(px(4.))
+                .gap(px(v_spacing as f32))
+                .w_full()
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                     {
                         cx.stop_propagation();
@@ -1372,28 +1623,45 @@ impl MainWindow {
                     }
                 }));
             if sub.items.is_empty() {
-                return container
-                    .child(
-                        div()
-                            .p(px(16.))
-                            .text_color(colors.muted_foreground)
-                            .child(t("Main.Item.RefreshItems.Empty")),
-                    )
-                    .into_any_element();
-            }
-            if list_mode {
+                container = container.child(
+                    div()
+                        .p(px(16.))
+                        .text_color(colors.muted_foreground)
+                        .child(t("Main.Item.RefreshItems.Empty")),
+                );
+            } else if list_mode {
                 for item in &sub.items {
                     container = container.child(self.render_item_button(
-                        item, &sub.id, settings, true, cx,
+                        item,
+                        &sub.id,
+                        settings,
+                        true,
+                        button_h,
+                        max_text_w,
+                        cx,
                     ));
                 }
             } else {
-                let cols = ((panel_width / cell_width.max(40.0)).floor() as usize).max(1);
+                let cols = ((inner_width / cell_width).floor() as usize).max(1);
+                let half_gap = (h_spacing / 2.0) as f32;
                 for row_items in sub.items.chunks(cols) {
-                    let mut row = div().flex().flex_row().items_start().w_full();
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .w_full()
+                        .gap(px(h_spacing as f32))
+                        .pl(px(half_gap))
+                        .pr(px(half_gap));
                     for item in row_items {
                         row = row.child(self.render_item_button(
-                            item, &sub.id, settings, false, cx,
+                            item,
+                            &sub.id,
+                            settings,
+                            false,
+                            button_h,
+                            max_text_w,
+                            cx,
                         ));
                     }
                     container = container.child(row);
@@ -1407,6 +1675,7 @@ impl MainWindow {
             let text = (settings.sub_category_text_size > 0.0).then(|| {
                 div()
                     .text_size(px(settings.sub_category_text_size as f32))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(sub.name.clone())
                     .into_any_element()
             });
@@ -1422,7 +1691,15 @@ impl MainWindow {
 
         match settings.sub_category_style {
             SubCategoryStyle::Card => {
-                let mut stack = div().id("card-panel").flex().flex_col().gap(px(10.)).p(px(8.));
+                // 卡片内部可用宽度 = 面板宽度 - 滚动区左右padding(8*2) - 卡片左右padding(12*2) - 卡片边框(1*2)。
+                let card_inner_w = (panel_width - 16.0 - 24.0 - 2.0).max(40.0);
+                let mut stack = div()
+                    .id("card-panel")
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(8.))
+                    .w_full();
                 for sub in &category.sub_categories {
                     let sub_for_ctx = sub.id.clone();
                     let card = div()
@@ -1433,8 +1710,8 @@ impl MainWindow {
                         .p(px(12.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(colors.border)
-                        .bg(ui::layer_bg(cx))
+                        .border_color(ui::stroke_bg(cx))
+                        .bg(paper_bg)
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                             {
                                 cx.stop_propagation();
@@ -1450,10 +1727,17 @@ impl MainWindow {
                             }
                         }))
                         .child(header(sub, cx))
-                        .child(render_items(sub, cx));
+                        .child(render_items(sub, card_inner_w, cx));
                     stack = stack.child(card);
                 }
-                div().id("card-scroll").size_full().overflow_y_scroll().p(px(6.)).child(stack).into_any_element()
+                div()
+                    .id("card-scroll-host")
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(self.panel_scroll_view("card-scroll", stack, cx))
+                    .into_any_element()
             }
             SubCategoryStyle::Tab => match settings.sub_category_tab_visual {
                 SubCategoryTabVisualStyle::Classic => {
@@ -1465,7 +1749,7 @@ impl MainWindow {
                         .px(px(8.))
                         .pt(px(8.))
                         .border_b_1()
-                        .border_color(colors.border);
+                        .border_color(ui::stroke_bg(cx));
                     for sub in &category.sub_categories {
                         let selected = sub.id == active;
                         let sub_for_click = sub.id.clone();
@@ -1480,6 +1764,7 @@ impl MainWindow {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.current_sub = Some(sub_for_click.clone());
+                                    this.reset_panel_scroll();
                                     this.menu = None;
                                     cx.notify();
                                 }))
@@ -1492,7 +1777,7 @@ impl MainWindow {
                         .find(|s| s.id == active)
                         .cloned();
                     let content = match active_sub {
-                        Some(sub) => render_items(&sub, cx),
+                        Some(sub) => render_items(&sub, (panel_width - 16.0).max(40.0), cx),
                         None => div().into_any_element(),
                     };
                     div()
@@ -1500,7 +1785,11 @@ impl MainWindow {
                         .flex()
                         .flex_col()
                         .child(tabs)
-                        .child(div().id("panel-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .child(self.panel_scroll_view(
+                            "panel-scroll",
+                            div().p(px(8.)).w_full().child(content),
+                            cx,
+                        ))
                         .into_any_element()
                 }
                 SubCategoryTabVisualStyle::Highlight => {
@@ -1523,6 +1812,7 @@ impl MainWindow {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                     this.current_sub = Some(sub_for_click.clone());
+                                    this.reset_panel_scroll();
                                     this.menu = None;
                                     cx.notify();
                                 }))
@@ -1547,7 +1837,7 @@ impl MainWindow {
                         .find(|s| s.id == active)
                         .cloned();
                     let content = match active_sub {
-                        Some(sub) => render_items(&sub, cx),
+                        Some(sub) => render_items(&sub, (panel_width - 16.0).max(40.0), cx),
                         None => div().into_any_element(),
                     };
                     div()
@@ -1555,7 +1845,11 @@ impl MainWindow {
                         .flex()
                         .flex_col()
                         .child(tabs)
-                        .child(div().id("panel-scroll").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().child(content))
+                        .child(self.panel_scroll_view(
+                            "panel-scroll",
+                            div().p(px(8.)).w_full().child(content),
+                            cx,
+                        ))
                         .into_any_element()
                 }
             },
@@ -1790,6 +2084,7 @@ impl MainWindow {
                         if idx > 0 && idx < data.categories.len() {
                             data.categories.swap(idx - 1, idx);
                             this.selected_category = idx - 1;
+                            this.reset_panel_scroll();
                             this.save_data(data);
                         }
                         cx.notify();
@@ -1802,6 +2097,7 @@ impl MainWindow {
                         if idx + 1 < data.categories.len() {
                             data.categories.swap(idx, idx + 1);
                             this.selected_category = idx + 1;
+                            this.reset_panel_scroll();
                             this.save_data(data);
                         }
                         cx.notify();
@@ -2806,7 +3102,7 @@ impl Render for MainWindow {
         let data = self.host.launcher_snapshot();
         let title = self.title();
         let viewport = window.viewport_size();
-        let right_width = (f32::from(viewport.width) as f64 - self.left_pane_width - 16.0).max(100.0);
+        let right_width = (f32::from(viewport.width) as f64 - self.left_pane_width - 24.0).max(100.0);
         let panel_bg = ui::window_bg(cx);
         let paper_bg = ui::paper_bg(cx);
         let hover_bg = ui::hover_bg(cx);
@@ -2879,13 +3175,55 @@ impl Render for MainWindow {
                     .child(div().text_size(px(14.)).child("✕")),
             );
 
-        // 左侧分类列表
+        // 左侧分类列表：参照 Argus section rail，选中背景卡片 + 左侧蓝色 3×18 竖条
+        // 随分类切换在 250ms Fluent move 曲线上滑动。
+        let nav_item_gap = 2.0f32;
+        let nav_row_h = ((settings.category_icon_size.max(settings.category_text_size * 1.35))
+            .max(18.0) as f32
+            + 12.0)
+            .max(36.0);
+        let nav_mark_y = gpui_kit::base::motion::transition(
+            SharedString::from("main-cat-nav-mark"),
+            self.selected_category as f32 * (nav_row_h + nav_item_gap),
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(250)),
+            window,
+            cx,
+        );
+        let nav_mark_bg = paper_bg;
+        let nav_mark_border = ui::stroke_strong_bg(cx);
+        let nav_accent = ui::accent_color(cx);
+        let nav_text = colors.foreground;
+        let nav_muted = ui::text_muted(cx);
+        let nav_hover = hover_bg;
         let mut left_list = div()
             .id("category-list")
+            .relative()
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .p(px(6.));
+            .gap(px(nav_item_gap))
+            .p(px(6.))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .right(px(4.))
+                    .top(px(6.0 + nav_mark_y))
+                    .h(px(nav_row_h))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(nav_mark_border)
+                    .bg(nav_mark_bg)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(((nav_row_h - 18.0) / 2.0).max(0.0)))
+                            .w(px(3.))
+                            .h(px(18.))
+                            .rounded(px(1.5))
+                            .bg(nav_accent),
+                    ),
+            );
         for (idx, cat) in data.categories.iter().enumerate() {
             let selected = idx == self.selected_category;
             let cat_id = cat.id.clone();
@@ -2898,27 +3236,33 @@ impl Render for MainWindow {
             let text_el = (text_size > 0.0).then(|| {
                 div()
                     .text_size(px(text_size as f32))
-                    .text_color(colors.foreground)
+                    .line_height(px(text_size as f32 * 1.35))
                     .child(cat.name.clone())
                     .into_any_element()
             });
+            let row_text = if selected { nav_text } else { nav_muted };
             let mut row = div()
                 .id(format!("cat-{}", cat.id))
+                .relative()
+                .h(px(nav_row_h))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .px(px(8.))
-                .py(px(6.))
+                .px(px(12.))
                 .rounded(px(6.))
+                .text_color(row_text)
                 .cursor_pointer()
-                .when(selected, move |d| d.bg(paper_bg))
-                .hover(move |s| s.bg(hover_bg))
+                .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .when(!selected, move |d| {
+                    d.hover(move |s| s.bg(nav_hover).text_color(nav_text))
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                     let _ = &cat_id_click;
                     this.selected_category = idx;
                     this.current_sub = None;
                     this.ensure_selection();
+                    this.reset_panel_scroll();
                     this.menu = None;
                     cx.notify();
                 }))
@@ -2928,6 +3272,7 @@ impl Render for MainWindow {
                         this.selected_category = idx;
                         this.current_sub = None;
                         this.ensure_selection();
+                        this.reset_panel_scroll();
                         this.menu = Some(MenuState {
                             pos: event.position,
                             kind: MenuKind::Category(idx),
@@ -3032,11 +3377,11 @@ impl Render for MainWindow {
             .child(splitter)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
-                    .rounded(px(8.))
-                    .bg(paper_bg)
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _w, cx| {
                         if let Some(sub_id) = fallback_sub.clone() {
@@ -3148,4 +3493,46 @@ impl Render for MainWindow {
         }
         root
     }
+}
+
+/// 估算文字在限定宽度内会显示的行数（用于同一子分类内统一格子高度，避免每行错位）。
+/// 只用于布局预留高度，实际文本仍由 GPUI 的 line_clamp 精确裁切。
+fn estimate_text_lines(text: &str, max_width: f64, font_size: f64, max_lines: usize) -> usize {
+    let max_lines = max_lines.max(1);
+    if text.is_empty() || font_size <= 0.0 || max_width <= 0.0 {
+        return 1;
+    }
+    let mut lines = 1usize;
+    let mut line_w = 0.0f64;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            if ch == '\n' {
+                lines += 1;
+                line_w = 0.0;
+            }
+            if lines >= max_lines {
+                break;
+            }
+            continue;
+        }
+        // 中文/全角按 1 个字号宽，西文约 0.56 个字号宽，空格约 0.32。
+        let em = if ch.is_whitespace() {
+            0.32
+        } else if (ch as u32) > 0x2E7F {
+            1.0
+        } else {
+            0.56
+        };
+        let w = font_size * em;
+        if line_w > 0.0 && line_w + w > max_width {
+            lines += 1;
+            line_w = w;
+        } else {
+            line_w += w;
+        }
+        if lines >= max_lines {
+            break;
+        }
+    }
+    lines.clamp(1, max_lines)
 }

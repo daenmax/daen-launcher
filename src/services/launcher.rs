@@ -14,20 +14,82 @@ pub fn launch_item(item: &LauncherItem, as_admin: bool) -> Result<(), String> {
         return Err("项目路径为空".into());
     }
     match item.item_type {
-        LauncherItemType::Exe | LauncherItemType::Lnk | LauncherItemType::File => {
+        LauncherItemType::Exe => {
+            let args = if item.arguments.trim().is_empty() {
+                None
+            } else {
+                Some(item.arguments.as_str())
+            };
+            let workdir = Path::new(path)
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().to_string());
+            if as_admin || item.run_as_admin {
+                platform::shell_execute_with_dir(path, args, "runas", workdir.as_deref())
+            } else if platform::launch_executable_detached(path, args, workdir.as_deref()) {
+                Ok(())
+            } else {
+                // 无法使用 explorer 作为父进程时退回系统 ShellExecute
+                platform::shell_execute_with_dir(path, args, "open", workdir.as_deref())
+            }
+        }
+        LauncherItemType::Lnk => {
+            if !(as_admin || item.run_as_admin)
+                && let Some(mut resolved) = platform::shell::resolve_shortcut_file(path)
+            {
+                // 快捷方式解析成真实目标后，用 explorer 作为父进程启动，避免被任务管理器
+                // 归到 Daen Launcher 进程组下。
+                if !item.arguments.trim().is_empty() {
+                    if !resolved.arguments.trim().is_empty() {
+                        resolved.arguments.push(' ');
+                    }
+                    resolved.arguments.push_str(item.arguments.trim());
+                }
+                if resolved.item_type == LauncherItemType::Exe {
+                    let args = if resolved.arguments.trim().is_empty() {
+                        None
+                    } else {
+                        Some(resolved.arguments.as_str())
+                    };
+                    let workdir = Path::new(&resolved.path)
+                        .parent()
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.to_string_lossy().to_string());
+                    if platform::launch_executable_detached(
+                        &resolved.path,
+                        args,
+                        workdir.as_deref(),
+                    ) {
+                        return Ok(());
+                    }
+                } else if resolved.item_type != LauncherItemType::Lnk
+                    && launch_item(&resolved, false).is_ok()
+                {
+                    return Ok(());
+                }
+            }
             let verb = if as_admin || item.run_as_admin {
                 "runas"
             } else {
                 "open"
             };
-            let workdir = if item.item_type == LauncherItemType::Lnk {
+            let args = if item.arguments.trim().is_empty() {
                 None
             } else {
-                Path::new(path)
-                    .parent()
-                    .filter(|p| p.is_dir())
-                    .map(|p| p.to_string_lossy().to_string())
+                Some(item.arguments.as_str())
             };
+            platform::shell_execute_with_dir(path, args, verb, None)
+        }
+        LauncherItemType::File => {
+            let verb = if as_admin || item.run_as_admin {
+                "runas"
+            } else {
+                "open"
+            };
+            let workdir = Path::new(path)
+                .parent()
+                .filter(|p| p.is_dir())
+                .map(|p| p.to_string_lossy().to_string());
             let args = if item.arguments.trim().is_empty() {
                 None
             } else {

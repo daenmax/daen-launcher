@@ -1,5 +1,25 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-23 第七十一轮：修复启动器进程树/文字行数/排版/侧栏动画/平滑滚动/卡片背景）
+
+### 本轮改动
+- **启动器不把被启动应用挂到自己进程树下**：`platform::launch_executable_detached` 用 `GetShellWindow` 取 explorer PID，通过 `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` 让 `CreateProcessW` 以 explorer 为父进程启动 Exe；Lnk 先用 `resolve_shortcut_file` 解析为真实 Exe 后再走同路径。管理员启动/解析失败时回退 `ShellExecuteExW`。实测 notepad 父进程 PID = explorer PID（14500）。
+- **项目文字最多显示行数有效**：`render_item_button` 文本固定宽度并加 `.line_clamp(max_lines).text_ellipsis().overflow_hidden()`，平铺居中、列表左对齐；默认 1 行时超出显示省略号，不再换行。
+- **排版/对齐修复**：
+  - 复刻 C# `UniformWrapPanel` 统一格子高度：同一子分类内先估算最大显示行数（受 `ItemTextMaxLines` 限制），所有按钮统一高度、行 gap=纵向间距，图标/文字垂直居中。
+  - 修正格子宽度重复计算 spacing 的 bug：格子宽 = `compute_item_cell_width()`（含横向间距），按钮宽 = 格子宽 - 横向间距，行内 gap + 左右半间距，列数 = `floor(卡片内部可用宽 / 格子宽)`；`right_width` 修正为扣除左右 padding + 分隔条共 24px。
+- **主窗口左侧边栏动画/蓝色竖条**：参照 Argus section rail，分类行固定高度（按图标/文字设置计算，最小 36px），选中背景卡片 + 左侧 3×18 蓝色竖条，用 `motion::transition` 250ms Fluent move 曲线随分类切换滑动；选中项半粗体，未选中悬停反馈。
+- **平滑滚动**：主面板（Card 与 Tab 两种风格）改为自绘滚动视口：`.on_scroll` 捕获滚轮（行高换算 100px/3 行），目标偏移 + 临界阻尼弹簧解析解（ω=55，约 170ms 停稳，可连续滚动不跳变），`smol::Timer` 16ms 推进并用 `on_prepaint` 实时测量视口/内容高度；右侧绘制细滚动条。切换分类/子分类回到顶部。
+- **卡片背景修复**：移除主窗口右侧外层 `paper_bg` 白色容器与圆角底，改为透明；只有各子分类卡片使用 `paper_bg`（白/半透明材质），项目按钮改为透明无边框（仅 hover 显示浅 wash + 细边框），卡片间直接透出 Arke frame/grain 材质。
+
+### 验证
+- Debug 实机：主窗口卡片白色、间隙透出背景材质，`常用` 分类 20+ 项目全部单行省略号、列/行对齐；左侧选中项显示蓝色竖条；滚轮滚动到下方卡片并保持布局；`cargo test` 通过（5 passed / 7 ignored）。
+
+### 关键决策 / 踩坑
+- 不用 `cmd /c start` 规避进程分组（引号/特殊字符风险大），采用 Win32 官方的 `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` 指定 explorer 为父进程，能保留参数、工作目录与无窗口闪烁。
+- GPUI 0.3 没有 Argus 的 `smooth_scroll` 补丁，改用可控的自绘偏移 + 临界阻尼解析弹簧，避免与 GPUI 内置滚动监听冲突（注意不要同时使用 `overflow_y_scroll`）。
+- Card 内边距/边框/滚动区 padding 都会影响列数计算，统一用明确的 `card_inner_w` 计算列数，避免最后一列被裁切。
+
 ## 最新变更（2026-12-23 第七十轮：参照 Arke 复刻 4 种背景材质与自然亚克力）
 
 ### 本轮改动

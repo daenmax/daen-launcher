@@ -551,6 +551,113 @@ pub fn shell_execute_with_dir(
     Ok(())
 }
 
+/// 以资源管理器（explorer.exe）为父进程启动可执行文件。
+///
+/// Windows 任务管理器会按父进程 PID 把子进程挂到启动器下面；直接用
+/// ShellExecute/CreateProcess 启动时，被启动的应用会显示成 Daen Launcher 的子进程。
+/// 这里通过 `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` 把父进程指定为 shell（explorer），
+/// 启动后的应用就会作为独立的顶层进程出现在任务管理器中。
+/// 返回 false 时调用方应回退到 ShellExecuteExW。
+pub fn launch_executable_detached(
+    exe: &str,
+    args: Option<&str>,
+    workdir: Option<&str>,
+) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+            PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            STARTUPINFOEXW, UpdateProcThreadAttribute,
+        },
+    };
+
+    // 组合命令行：exe 路径加引号，后面拼接原始参数（与 C# ProcessStartInfo.Arguments 一致）。
+    let mut command_line = format!("\"{exe}\"");
+    if let Some(args) = args.filter(|a| !a.trim().is_empty()) {
+        command_line.push(' ');
+        command_line.push_str(args);
+    }
+    let mut cmd_wide: Vec<u16> = command_line.encode_utf16().chain(std::iter::once(0)).collect();
+    let exe_wide = to_wide(exe);
+    let dir_wide = workdir.map(to_wide);
+
+    unsafe {
+        // 通过 GetShellWindow 拿到当前桌面 explorer 的 PID。
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return false;
+        }
+        let mut explorer_pid = 0u32;
+        let _ = GetWindowThreadProcessId(shell, Some(&mut explorer_pid));
+        if explorer_pid == 0 {
+            return false;
+        }
+        let Ok(explorer) = OpenProcess(PROCESS_CREATE_PROCESS, false, explorer_pid) else {
+            return false;
+        };
+
+        // 分配 PROC_THREAD_ATTRIBUTE_LIST（大小由系统在第一次调用时给出）。
+        let mut attr_size = 0usize;
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+        if attr_size == 0 {
+            let _ = CloseHandle(explorer);
+            return false;
+        }
+        let word = std::mem::size_of::<usize>();
+        let mut attr_buf = vec![0usize; (attr_size + word - 1) / word];
+        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut c_void);
+        if InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size).is_err() {
+            let _ = CloseHandle(explorer);
+            return false;
+        }
+        let updated = UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+            Some(&explorer as *const _ as *const c_void),
+            std::mem::size_of::<windows::Win32::Foundation::HANDLE>(),
+            None,
+            None,
+        )
+        .is_ok();
+
+        let mut result = false;
+        if updated {
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            startup.lpAttributeList = attr_list;
+            let mut info = PROCESS_INFORMATION::default();
+            let dir_ptr = dir_wide
+                .as_ref()
+                .map(|d| PCWSTR(d.as_ptr()))
+                .unwrap_or(PCWSTR::null());
+            result = CreateProcessW(
+                PCWSTR(exe_wide.as_ptr()),
+                Some(windows::core::PWSTR(cmd_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                EXTENDED_STARTUPINFO_PRESENT,
+                None,
+                dir_ptr,
+                &startup.StartupInfo,
+                &mut info,
+            )
+            .is_ok();
+            if result {
+                let _ = CloseHandle(info.hProcess);
+                let _ = CloseHandle(info.hThread);
+            }
+        }
+        DeleteProcThreadAttributeList(attr_list);
+        let _ = CloseHandle(explorer);
+        result
+    }
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     shell_execute(url, None, "open")
 }
