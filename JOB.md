@@ -1086,3 +1086,9 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 - `MainWindow.BuildCardPanel` 的 ScrollViewer：横向内容改为 `HorizontalContentAlignment = Stretch`，右侧 padding 从 `8` 调为 `20`（WinUI 纵向滚动条覆盖在内容右侧，约 12px 宽 + 8px 间隙），分类卡片不再被滚动条遮住右边框/圆角。
 - `MainWindow.BuildTabContent` 的 ScrollViewer 同步把右侧 padding 调为 `20`（`Padding = new Thickness(8, 8, 20, 8)`），避免 Tab 风格下最右列项目被滚动条压住。
 - 已重新 `dotnet publish` 并更新 `build/DaenLauncher.exe`；版本保持 1.7.2。
+
+## 最新变更（2026-12-23 第七十轮：版本号 1.7.3 + 提交）
+
+- `DaenLauncher/DaenLauncher.csproj` 版本号 `1.7.2` → **1.7.3**。
+- 新增 `updateLog/1.7.3_zh_cn.md`、`updateLog/1.7.3_en_us.md`（内存优化、附属窗口关闭即销毁、滚动条遮挡修复）。
+- 已 `dotnet publish` 重新生成单文件 `build/DaenLauncher.exe` 并提交 `main`。
