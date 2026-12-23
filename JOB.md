@@ -1,5 +1,15 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-23 第七十二轮：项目拖拽实时预览 + 分支整理）
+
+### 本轮改动
+- **项目拖拽实时排序预览**：新增 `DragPreview { sub_id, item_id, order }`。
+  - 拖动经过同子分类的其他项目时，`on_drag_move::<ItemDrag>` 用目标项 `bounds.contains(pointer)` 判断命中，立即把拖动项目移动到目标项原来的格子（同 C# `MoveDraggedButtonByPosition` 的 slot 替换语义），`render_items` 按预览顺序渲染，源项目 opacity 0.32。
+  - 松手落在同子分类（项目/卡片/空白）时 `handle_item_drop` 直接提交预览顺序 `commit_drag_preview`；落点空白且没有预览不改顺序；跨子分类仍按旧逻辑移除并插入目标子分类；拖拽取消/窗口外松手通过 `render` 中 `!cx.has_active_drag()` 与根节点 `on_mouse_up` 清理预览，不写盘。
+  - 拖拽浮层 `ItemGhostView` 改为显示真实图标（缓存图标）或占位 glyph + 项目名称，替代原来的紫色“⋯”。
+  - 实测：拖动“腾讯会议”经过同排项目时图标实时让位/移动；拖到目标松手后 `launcher.json` 顺序写入；窗口外松手取消后顺序未变（测试后已用备份还原数据）。
+- **分支整理**：按用户要求将 Rust 版本移至 `rust` 分支，本地 `main` 分支恢复到 C# 1.7.2 提交（`origin/main` / `archive/csharp` = 5db5d4c）；工作区保持检出 `rust` 分支以便继续 Rust 开发。
+
 ## 最新变更（2026-12-23 第七十一轮：修复启动器进程树/文字行数/排版/侧栏动画/平滑滚动/卡片背景）
 
 ### 本轮改动

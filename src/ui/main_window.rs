@@ -40,6 +40,14 @@ struct ItemDrag {
     item_id: String,
 }
 
+/// 拖拽过程中的实时排序预览（只在源子分类内生效，松手才写盘）。
+struct DragPreview {
+    sub_id: String,
+    item_id: String,
+    /// 该子分类项目的预览顺序（项目 id）。
+    order: Vec<String>,
+}
+
 #[derive(Clone)]
 struct CategoryDrag {
     cat_id: String,
@@ -56,6 +64,47 @@ impl Render for GhostView {
             .text_color(ui::hsla_u32(0xffffffff))
             .text_size(px(12.))
             .child("⋯")
+    }
+}
+
+/// 拖动项目时跟随鼠标的“快照”：显示真实图标 + 名称（对齐 C# 版拖拽预览）。
+struct ItemGhostView {
+    name: String,
+    icon: Option<Arc<Image>>,
+    glyph: &'static str,
+}
+
+impl Render for ItemGhostView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = cx.theme().colors.foreground;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(ui::stroke_strong_bg(cx))
+            .bg(ui::flyout_bg(cx))
+            .opacity(0.92)
+            .child(match &self.icon {
+                Some(icon) => img(icon.clone())
+                    .w(px(26.))
+                    .h(px(26.))
+                    .into_any_element(),
+                None => div()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(18.))
+                    .child(self.glyph)
+                    .into_any_element(),
+            })
+            .child(div().text_size(px(13.)).text_color(text).child(self.name.clone()))
     }
 }
 
@@ -185,6 +234,8 @@ pub struct MainWindow {
     panel_scroll_viewport: Rc<Cell<f32>>,
     /// 内容总高度（由 on_prepaint 实时测量）。
     panel_scroll_content: Rc<Cell<f32>>,
+    /// 项目拖拽时的实时排序预览。
+    drag_preview: Option<DragPreview>,
     emoji_input: Entity<InputState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
@@ -239,6 +290,7 @@ impl MainWindow {
             panel_scroll_animating: false,
             panel_scroll_viewport: Rc::new(Cell::new(0.0)),
             panel_scroll_content: Rc::new(Cell::new(0.0)),
+            drag_preview: None,
             emoji_input,
             focus_handle,
             _subs: subs,
@@ -1385,6 +1437,18 @@ impl MainWindow {
         let align = settings.item_content_alignment;
         let item_hover_bg = ui::hover_bg(cx);
         let item_hover_border = ui::stroke_bg(cx);
+        // 正在拖拽的源项目降低不透明度，实时重排时能看出哪一项在移动。
+        let is_dragging = self
+            .drag_preview
+            .as_ref()
+            .is_some_and(|p| p.sub_id == sub_id && p.item_id == item.id);
+        let ghost_name = item.name.clone();
+        let ghost_icon = self.host.cached_item_icon(item).map(|b| ui::png_image(&b));
+        let ghost_glyph = match item.item_type {
+            LauncherItemType::Url | LauncherItemType::Protocol | LauncherItemType::Uwp => "🔗",
+            LauncherItemType::Folder => "📁",
+            _ => "📄",
+        };
         let button = div()
             .id(format!("item-{}", item.id))
             .flex()
@@ -1401,6 +1465,7 @@ impl MainWindow {
             .when(list_mode, |d| d.w_full())
             .when(!list_mode, |d| d.w(px(button_w as f32)))
             .h(px(button_h as f32))
+            .when(is_dragging, |d| d.opacity(0.32))
             .when(align == ItemHorizontalAlignment::Left, |d| d.justify_start())
             .when(align == ItemHorizontalAlignment::Center, |d| d.justify_center())
             .when(align == ItemHorizontalAlignment::Right, |d| d.justify_end())
@@ -1412,8 +1477,25 @@ impl MainWindow {
                     from_sub_id: sub_id.to_string(),
                     item_id: item.id.clone(),
                 },
-                |_, _, _, cx| cx.new(|_| GhostView),
+                move |_, _, _, cx| {
+                    cx.new(|_| ItemGhostView {
+                        name: ghost_name.clone(),
+                        icon: ghost_icon.clone(),
+                        glyph: ghost_glyph,
+                    })
+                },
             )
+            .on_drag_move::<ItemDrag>(cx.listener({
+                let target_sub = sub_id.to_string();
+                let target_item = item.id.clone();
+                move |this, event: &DragMoveEvent<ItemDrag>, _window, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let drag = event.drag(cx).clone();
+                    this.preview_item_drag_move(&drag, &target_sub, &target_item, cx);
+                }
+            }))
             .on_drop(cx.listener(move |this, drag: &ItemDrag, _window, cx| {
                 this.handle_item_drop(drag, &sub_for_drop, &item_drop.id, cx);
             }))
@@ -1454,6 +1536,87 @@ impl MainWindow {
         button.into_any_element()
     }
 
+    /// 拖动经过某个项目上方时，实时更新该子分类的预览顺序（拖到目标项目原来的格子）。
+    fn preview_item_drag_move(
+        &mut self,
+        drag: &ItemDrag,
+        target_sub: &str,
+        target_item: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.from_sub_id != target_sub || drag.item_id == target_item {
+            return;
+        }
+        // 第一次进入预览时，从当前数据快照初始化顺序。
+        let need_init = self
+            .drag_preview
+            .as_ref()
+            .map(|p| p.sub_id != drag.from_sub_id || p.item_id != drag.item_id)
+            .unwrap_or(true);
+        if need_init {
+            let data = self.host.launcher_snapshot();
+            let Some(sub) = data
+                .categories
+                .iter()
+                .flat_map(|c| c.sub_categories.iter())
+                .find(|s| s.id == drag.from_sub_id)
+            else {
+                return;
+            };
+            self.drag_preview = Some(DragPreview {
+                sub_id: drag.from_sub_id.clone(),
+                item_id: drag.item_id.clone(),
+                order: sub.items.iter().map(|i| i.id.clone()).collect(),
+            });
+        }
+        let Some(preview) = self.drag_preview.as_mut() else {
+            return;
+        };
+        let Some(old_idx) = preview.order.iter().position(|id| id == &drag.item_id) else {
+            return;
+        };
+        let Some(target_idx) = preview.order.iter().position(|id| id == target_item) else {
+            return;
+        };
+        if old_idx != target_idx {
+            let moved = preview.order.remove(old_idx);
+            preview.order.insert(target_idx.min(preview.order.len()), moved);
+            cx.notify();
+        }
+    }
+
+    /// 把当前预览顺序写回该子分类数据；返回是否有变化。
+    fn commit_drag_preview(&mut self, preview: &DragPreview) -> bool {
+        let mut data = self.host.launcher_snapshot();
+        let mut changed = false;
+        'outer: for cat in &mut data.categories {
+            for sub in &mut cat.sub_categories {
+                if sub.id != preview.sub_id {
+                    continue;
+                }
+                let current_ids: Vec<String> = sub.items.iter().map(|i| i.id.clone()).collect();
+                if current_ids != preview.order {
+                    let mut old = std::mem::take(&mut sub.items);
+                    let mut ordered = Vec::with_capacity(old.len());
+                    for id in &preview.order {
+                        if let Some(pos) = old.iter().position(|i| &i.id == id) {
+                            ordered.push(old.remove(pos));
+                        }
+                    }
+                    // 兜底保留预览期间新增/遗漏的项目。
+                    ordered.append(&mut old);
+                    sub.items = ordered;
+                    changed = true;
+                }
+                break 'outer;
+            }
+        }
+        if changed {
+            self.save_data(data);
+        }
+        changed
+    }
+
     fn handle_item_drop(
         &mut self,
         drag: &ItemDrag,
@@ -1461,6 +1624,24 @@ impl MainWindow {
         target_item: &str,
         cx: &mut Context<Self>,
     ) {
+        // 同子分类：直接提交拖拽过程中看到的实时预览顺序（所见即所得）。
+        if drag.from_sub_id == target_sub {
+            if let Some(preview) = self.drag_preview.take() {
+                if preview.sub_id == drag.from_sub_id && preview.item_id == drag.item_id {
+                    self.commit_drag_preview(&preview);
+                    self.suppress_click_until =
+                        Some(Instant::now() + Duration::from_millis(400));
+                    cx.notify();
+                    return;
+                }
+            }
+            // 没有预览（如没有经过其它项目就松手）：落在空白处不改顺序。
+            if target_item.is_empty() || target_item == drag.item_id {
+                return;
+            }
+        }
+        self.drag_preview = None;
+        // 跨子分类或没有预览时的兜底：按目标位置插入。
         let mut data = self.host.launcher_snapshot();
         let mut moved: Option<LauncherItem> = None;
         'outer: for cat in &mut data.categories {
@@ -1490,7 +1671,7 @@ impl MainWindow {
                     sub.items.insert(idx, item);
                     self.save_data(data);
                     self.suppress_click_until =
-                        Some(Instant::now() + std::time::Duration::from_millis(400));
+                        Some(Instant::now() + Duration::from_millis(400));
                     cx.notify();
                     return;
                 }
@@ -1568,12 +1749,34 @@ impl MainWindow {
                 (inner_width - AppSettings::ITEM_BUTTON_CHROME_WIDTH - icon_extra).max(40.0);
             let max_text_w = if list_mode { list_text_w } else { grid_text_w };
 
+            // 拖拽时按实时预览顺序渲染；其余情况按数据原顺序。
+            let display_items: Vec<&LauncherItem> = if let Some(preview) = self
+                .drag_preview
+                .as_ref()
+                .filter(|p| p.sub_id == sub.id)
+            {
+                let mut ordered = Vec::with_capacity(sub.items.len());
+                for id in &preview.order {
+                    if let Some(item) = sub.items.iter().find(|i| &i.id == id) {
+                        ordered.push(item);
+                    }
+                }
+                for item in &sub.items {
+                    if !preview.order.iter().any(|id| id == &item.id) {
+                        ordered.push(item);
+                    }
+                }
+                ordered
+            } else {
+                sub.items.iter().collect()
+            };
+
             // 同一子分类内所有项目使用统一格子高度（对齐 C# UniformWrapPanel），
             // 这样即使有名字换行，每行的图标和文字也不会上下错位。
             let max_visual_lines = if text_size <= 0.0 {
                 0
             } else {
-                sub.items
+                display_items
                     .iter()
                     .map(|it| estimate_text_lines(&it.name, max_text_w, text_size, max_lines))
                     .max()
@@ -1617,12 +1820,10 @@ impl MainWindow {
                 .on_drop(cx.listener({
                     let sub_id = sub.id.clone();
                     move |this, drag: &ItemDrag, _w, cx| {
-                        if drag.from_sub_id != sub_id {
-                            this.handle_item_drop(drag, &sub_id, "", cx);
-                        }
+                        this.handle_item_drop(drag, &sub_id, "", cx);
                     }
                 }));
-            if sub.items.is_empty() {
+            if display_items.is_empty() {
                 container = container.child(
                     div()
                         .p(px(16.))
@@ -1630,7 +1831,7 @@ impl MainWindow {
                         .child(t("Main.Item.RefreshItems.Empty")),
                 );
             } else if list_mode {
-                for item in &sub.items {
+                for item in &display_items {
                     container = container.child(self.render_item_button(
                         item,
                         &sub.id,
@@ -1642,9 +1843,9 @@ impl MainWindow {
                     ));
                 }
             } else {
-                let cols = ((inner_width / cell_width).floor() as usize).max(1);
+                let cols = ((inner_width / cell_width).floor().max(1.0) as usize).max(1);
                 let half_gap = (h_spacing / 2.0) as f32;
-                for row_items in sub.items.chunks(cols) {
+                for row_items in display_items.chunks(cols) {
                     let mut row = div()
                         .flex()
                         .flex_row()
@@ -1655,7 +1856,7 @@ impl MainWindow {
                         .pr(px(half_gap));
                     for item in row_items {
                         row = row.child(self.render_item_button(
-                            item,
+                            *item,
                             &sub.id,
                             settings,
                             false,
@@ -1724,6 +1925,12 @@ impl MainWindow {
                                     },
                                 });
                                 cx.notify();
+                            }
+                        }))
+                        .on_drop(cx.listener({
+                            let sub_id = sub.id.clone();
+                            move |this, drag: &ItemDrag, _w, cx| {
+                                this.handle_item_drop(drag, &sub_id, "", cx);
                             }
                         }))
                         .child(header(sub, cx))
@@ -3096,6 +3303,10 @@ fn aux_icon_image(id: &str) -> Arc<Image> {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 拖拽如果在空白/窗口外结束，GPUI 会清掉 active_drag；这里同步清理预览顺序。
+        if self.drag_preview.is_some() && !cx.has_active_drag() {
+            self.drag_preview = None;
+        }
         self.flush_pending(window, cx);
         let colors = cx.theme().colors;
         let settings = self.host.settings_snapshot();
@@ -3426,6 +3637,10 @@ impl Render for MainWindow {
                     this.splitter_dragging = false;
                     let width = this.left_pane_width;
                     this.host.update_settings_quiet(|s| s.left_pane_width = width);
+                    cx.notify();
+                }
+                if this.drag_preview.is_some() {
+                    this.drag_preview = None;
                     cx.notify();
                 }
             }))
