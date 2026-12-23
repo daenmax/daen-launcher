@@ -209,7 +209,7 @@ pub struct ToolsWindow {
 
 impl ToolsWindow {
     pub fn new(host: Host, hwnd: HWND, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        ui::install_hide_on_close(window, cx);
+        ui::install_destroy_on_close(window, cx, crate::app::WindowKind::Tools);
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Main.Tools")));
         let tool_input = cx.new(|cx| TextareaState::new(window, cx));
         let tool_output = cx.new(|cx| TextareaState::new(window, cx));
@@ -448,7 +448,7 @@ impl ToolsWindow {
                 self.manage_config_open = false;
                 cx.notify();
             } else {
-                platform::hide_window(self.hwnd);
+                platform::request_close_window(self.hwnd);
             }
         }
     }

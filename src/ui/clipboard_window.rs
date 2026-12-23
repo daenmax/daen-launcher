@@ -1,5 +1,6 @@
 //! 剪贴板窗口：记录 / 归档列表、复制、编辑、归档、删除、清理。
 
+use std::{cell::RefCell, collections::HashMap, io::Cursor, path::Path as FsPath, sync::Arc};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,6 +18,45 @@ use crate::{
     ui,
 };
 
+thread_local! {
+    /// 剪贴板图片缩略图缓存（key = 路径|大小|修改时间），避免每次渲染都解码原图。
+    static THUMB_CACHE: RefCell<HashMap<String, Arc<Image>>> = RefCell::new(HashMap::new());
+}
+
+/// 读取并缩放剪贴板图片为小缩略图（显示尺寸最大 300×96，缩略图 480×200 覆盖高 DPI）。
+/// 原实现直接把 PNG 原图交给 GPUI 解码并进入全局图片缓存，16 张图片会占用上百 MB；
+/// 缩放缓存后只占几 MB，且不会在每次重绘时重复读盘/解码。
+fn clipboard_thumbnail(path: &FsPath) -> Option<Arc<Image>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{}|{}|{}", path.display(), meta.len(), modified);
+    if let Some(img) = THUMB_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Some(img);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let thumb = decoded.thumbnail(480, 200);
+    let mut cursor = Cursor::new(Vec::new());
+    thumb.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+    let img = Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        cursor.into_inner(),
+    ));
+    THUMB_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, img.clone());
+    });
+    Some(img)
+}
+
 pub struct ClipboardWindow {
     host: Host,
     hwnd: HWND,
@@ -30,7 +70,7 @@ pub struct ClipboardWindow {
 
 impl ClipboardWindow {
     pub fn new(host: Host, hwnd: HWND, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        ui::install_hide_on_close(window, cx);
+        ui::install_destroy_on_close(window, cx, crate::app::WindowKind::Clipboard);
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Main.Clipboard")));
         let focus_handle = cx.focus_handle();
         let this = Self {
@@ -73,7 +113,8 @@ impl ClipboardWindow {
     }
 
     fn close_or_hide(&mut self) {
-        platform::hide_window(self.hwnd);
+        // 关闭即销毁窗口，下次打开重新创建并释放 GPU/内存占用。
+        platform::request_close_window(self.hwnd);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -117,10 +158,10 @@ impl ClipboardWindow {
                 let full = entry.image_path.replace('\\', "/");
                 let path = crate::store::clipboard_dir().join(full);
                 if path.is_file() {
-                    if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(thumb) = clipboard_thumbnail(&path) {
                         content = content.child(
                             div().max_h(px(96.)).child(
-                                img(ui::png_image(&bytes)).max_h(px(96.)).max_w(px(300.)),
+                                img(thumb).max_h(px(96.)).max_w(px(300.)),
                             ),
                         );
                     }

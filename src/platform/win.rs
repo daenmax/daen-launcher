@@ -251,6 +251,18 @@ pub fn registry_hkcr() -> windows::Win32::System::Registry::HKEY {
 
 // ===== 窗口 =====
 
+/// 窗口句柄是否仍对应一个有效窗口（用于窗口销毁后停止后台几何监视任务）。
+pub fn window_is_valid(hwnd: HWND) -> bool {
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// 请求关闭窗口（发送 WM_CLOSE，走统一的 should_close 流程）。
+pub fn request_close_window(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
 pub fn window_is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }

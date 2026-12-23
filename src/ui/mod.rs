@@ -449,6 +449,25 @@ pub fn install_hide_on_close<T: 'static>(window: &mut Window, cx: &mut Context<T
     });
 }
 
+/// 附属窗口（设置/待办/随手记/剪贴板/常用工具/壁纸）关闭时销毁窗口，
+/// 释放该窗口的 D3D11 渲染器、交换链和 GPU 纹理；下次打开按需重建。
+/// 数据都保存在 Host/磁盘中，窗口重建后会重新读取；主窗口仍使用「隐藏到托盘」。
+pub fn install_destroy_on_close<T: 'static>(
+    window: &mut Window,
+    cx: &mut Context<T>,
+    kind: crate::app::WindowKind,
+) {
+    window.on_window_should_close(cx, move |window, _cx| {
+        if let Some(hwnd) = crate::platform::hwnd_of(window) {
+            crate::app::unregister_hwnd(kind, hwnd);
+        }
+        if kind == crate::app::WindowKind::Settings {
+            crate::app::clear_settings_entity();
+        }
+        true
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TitleButtons {
     CloseOnly,

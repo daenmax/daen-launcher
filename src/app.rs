@@ -44,6 +44,21 @@ pub fn get_hwnd(kind: WindowKind) -> Option<HWND> {
     })
 }
 
+/// 窗口销毁时移除句柄登记，下次打开会按需重新创建。
+pub fn unregister_hwnd(kind: WindowKind, hwnd: HWND) {
+    HWNDS.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.get(&kind).copied() == Some(hwnd.0 as isize) {
+            map.remove(&kind);
+        }
+    });
+}
+
+/// 设置窗口销毁后释放缓存的 Entity，避免持有旧视图。
+pub fn clear_settings_entity() {
+    SETTINGS_ENTITY.with(|cell| *cell.borrow_mut() = None);
+}
+
 fn window_options() -> WindowOptions {
     // 参照 Arke：创建窗口时直接使用 MicaBackdrop（渲染器清屏 alpha=0，DWM 接管材质），
     // 不能先用 Transparent（会留下 SetWindowCompositionAttribute 透明状态，导致 DWM
@@ -168,7 +183,9 @@ fn toggle_aux_window(kind: AuxWindow, force_show: Option<bool>, cx: &mut App) {
             };
             platform::show_window(hwnd, topmost);
         } else {
-            platform::hide_window(hwnd);
+            // 关闭附属窗口时直接销毁窗口，释放每窗口的 GPU/渲染资源；
+            // 下次显示会按需重建（数据都在 Host 中持久化）。
+            platform::request_close_window(hwnd);
         }
         return;
     }
@@ -673,7 +690,7 @@ pub fn spawn_geometry_watcher<T: 'static>(
     cx.spawn_in(window, async move |_this, cx| {
         loop {
             smol::Timer::after(Duration::from_millis(500)).await;
-            if host.is_exiting() {
+            if host.is_exiting() || !platform::window_is_valid(hwnd) {
                 break;
             }
             if !platform::window_is_visible(hwnd)

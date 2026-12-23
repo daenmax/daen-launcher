@@ -112,7 +112,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        ui::install_hide_on_close(window, cx);
+        ui::install_destroy_on_close(window, cx, WindowKind::Settings);
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Settings.Title")));
         let s = host.settings_snapshot();
         let proxy_host = ui::new_input(window, cx, &t("Settings.Proxy.HostPlaceholder"), &s.proxy_host);
@@ -511,7 +511,7 @@ impl SettingsWindow {
                 self.message = None;
                 cx.notify();
             } else {
-                platform::hide_window(self.hwnd);
+                platform::request_close_window(self.hwnd);
             }
         }
     }

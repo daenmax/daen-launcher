@@ -34,7 +34,7 @@ pub struct WallpaperWindow {
 
 impl WallpaperWindow {
     pub fn new(host: Host, hwnd: HWND, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        ui::install_hide_on_close(window, cx);
+        ui::install_destroy_on_close(window, cx, crate::app::WindowKind::Wallpaper);
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Main.Wallpaper")));
         let focus_handle = cx.focus_handle();
         let mut this = Self {
@@ -95,16 +95,20 @@ impl WallpaperWindow {
         if bytes.is_empty() {
             return None;
         }
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let format = if ext == "png" {
-            ImageFormat::Png
-        } else {
-            ImageFormat::Jpeg
-        };
-        Some(Arc::new(Image::from_bytes(format, bytes)))
+        // 壁纸预览只显示在窗口内，没必要把 4K 原图解码进全局图片缓存；
+        // 先缩放到预览尺寸（覆盖高 DPI），可把单张图片占用从几十 MB 降到几 MB。
+        const PREVIEW_MAX_W: u32 = 1440;
+        const PREVIEW_MAX_H: u32 = 900;
+        let decoded = image::load_from_memory(&bytes).ok()?;
+        let preview = decoded.thumbnail(PREVIEW_MAX_W, PREVIEW_MAX_H);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        preview
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .ok()?;
+        Some(Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            cursor.into_inner(),
+        )))
     }
 
     fn show_record_instantly(&mut self) {
@@ -214,7 +218,7 @@ impl WallpaperWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent) {
         if event.keystroke.key == "escape" {
-            platform::hide_window(self.hwnd);
+            platform::request_close_window(self.hwnd);
         }
     }
 }

@@ -39,17 +39,12 @@ impl NoteWindow {
         window.set_window_title(&format!("{} {}", crate::state::display_title(), t("Main.Note")));
         let host_for_close = host.clone();
         window.on_window_should_close(cx, move |window, _cx| {
-            // 与 C# 版一致：关闭/隐藏前把未保存修改落盘（本地）或尽力推送一次（云端）
+            // 关闭/销毁前把未保存修改落盘（本地）或尽力推送一次（云端），然后销毁窗口释放资源。
             host_for_close.note_flush_on_close();
-            let exiting = host_for_close.is_exiting();
-            if exiting {
-                true
-            } else {
-                if let Some(h) = crate::platform::hwnd_of(window) {
-                    platform::hide_window(h);
-                }
-                false
+            if let Some(h) = crate::platform::hwnd_of(window) {
+                crate::app::unregister_hwnd(crate::app::WindowKind::Note, h);
             }
+            true
         });
         let title_input = ui::new_input(window, cx, &t("Note.TitleLabel"), "");
         let body_input = cx.new(|cx| TextareaState::new(window, cx).placeholder(t("Note.EditorPlaceholder")));
@@ -286,7 +281,7 @@ impl NoteWindow {
     fn close_or_hide(&mut self, cx: &mut Context<Self>) {
         self.host.note_flush_on_close();
         self.dirty = self.host.note_is_dirty();
-        platform::hide_window(self.hwnd);
+        platform::request_close_window(self.hwnd);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
