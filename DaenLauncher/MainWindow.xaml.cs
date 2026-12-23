@@ -1199,7 +1199,8 @@ public sealed partial class MainWindow : Window
         var scrollViewer = new ScrollViewer
         {
             Content = itemsHost,
-            Padding = new Thickness(8),
+            // 右侧多留出滚动条宽度（WinUI 滚动条是覆盖在内容上的，不留间距会压住最右列项目）
+            Padding = new Thickness(8, 8, 20, 8),
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             // 横向必须禁用滚动：否则内容会以"无限宽"测量，等宽面板拿不到视口宽度，
             // 列表模式的按钮就没法铺满整行（BUG：悬停高亮只有内容那么宽）
@@ -1224,7 +1225,10 @@ public sealed partial class MainWindow : Window
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             // 同 Tab 风格：横向禁用滚动，卡片内容才能撑满视口宽度（否则收缩到内容宽）
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Padding = new Thickness(4, 8, 8, 8)
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            // WinUI 的纵向滚动条覆盖在内容右侧：右侧留 20px（滚动条约 12px + 8px 间隙），
+            // 卡片铺满时不会被滚动条遮住右边框/圆角。
+            Padding = new Thickness(4, 8, 20, 8)
         };
 
         var stack = new StackPanel { Spacing = 12 };

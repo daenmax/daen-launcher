@@ -1079,3 +1079,10 @@ build.bat / clean.bat   双击可用的编译/清理脚本
 - 打开全部附属功能约 **106MB**（原 165MB，下降约 36%）；剪贴板窗口增量从约 +50MB 降至约 +17MB。
 - 关闭全部附属功能约 **95MB**（原 163MB，下降约 42%）。
 - 说明：关闭后仍高于基线是 WinUI3/XAML 与 .NET 原生缓存/堆保留所致，应用层无法完全归还；但已比旧版明显降低。`dotnet build -c Release` 0 错误；冒烟测试剪贴板/壁纸窗口打开、关闭及热键重建正常。
+
+## 最新变更（2026-12-23 第六十九轮：修复 C# 启动器纵向滚动条遮挡分类卡片）
+
+### 本轮改动
+- `MainWindow.BuildCardPanel` 的 ScrollViewer：横向内容改为 `HorizontalContentAlignment = Stretch`，右侧 padding 从 `8` 调为 `20`（WinUI 纵向滚动条覆盖在内容右侧，约 12px 宽 + 8px 间隙），分类卡片不再被滚动条遮住右边框/圆角。
+- `MainWindow.BuildTabContent` 的 ScrollViewer 同步把右侧 padding 调为 `20`（`Padding = new Thickness(8, 8, 20, 8)`），避免 Tab 风格下最右列项目被滚动条压住。
+- 已重新 `dotnet publish` 并更新 `build/DaenLauncher.exe`；版本保持 1.7.2。
