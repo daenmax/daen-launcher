@@ -324,7 +324,7 @@ impl Render for NoteWindow {
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background.opacity(0.94))
+            .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {

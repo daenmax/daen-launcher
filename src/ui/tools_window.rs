@@ -10,7 +10,7 @@ use std::{
 };
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::StatefulInteractiveElement as _;
@@ -86,6 +86,14 @@ const CATEGORIES: [(&str, &str, &[(&str, &str)]); 4] = [
         ],
     ),
 ];
+
+/// 工具页下拉框浮层状态（参照 Argus select）。
+struct ToolsDropdownState {
+    labels: Vec<String>,
+    selected: usize,
+    anchor: Option<(f32, f32, f32, f32)>,
+    on_select: Rc<dyn Fn(&mut ToolsWindow, usize)>,
+}
 
 pub struct ToolsWindow {
     host: Host,
@@ -196,6 +204,7 @@ pub struct ToolsWindow {
     qr_png: Option<Vec<u8>>,
     qr_status: String,
     qr_status_error: bool,
+    open_dropdown: Option<ToolsDropdownState>,
 }
 
 impl ToolsWindow {
@@ -327,6 +336,7 @@ impl ToolsWindow {
             qr_png: None,
             qr_status: String::new(),
             qr_status_error: false,
+            open_dropdown: None,
         };
         ui::apply_theme_and_backdrop(window, cx);
         let rx = host.subscribe();
@@ -399,6 +409,7 @@ impl ToolsWindow {
         self.saved_inputs.insert(self.tool, input_val);
         self.saved_outputs.insert(self.tool, output_val);
         self.tool = tool;
+        self.open_dropdown = None;
         self.category = CATEGORIES
             .iter()
             .find(|(_, _, tools)| tools.iter().any(|(id, _)| *id == tool))
@@ -423,7 +434,10 @@ impl ToolsWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            if self.wifi_menu.is_some() {
+            if self.open_dropdown.is_some() {
+                self.open_dropdown = None;
+                cx.notify();
+            } else if self.wifi_menu.is_some() {
                 self.wifi_menu = None;
                 cx.notify();
             } else if self.wifi_dialog.is_some() {
@@ -962,31 +976,66 @@ fn option_chips(
     on_select: impl Fn(&mut ToolsWindow, usize) + 'static,
     cx: &mut Context<ToolsWindow>,
 ) -> AnyElement {
-    let colors = cx.theme().colors;
-    let cb = std::rc::Rc::new(on_select);
-    let mut row = div().flex().flex_row().flex_wrap().gap(px(4.));
-    for (idx, label) in labels.into_iter().enumerate() {
-        let cb = cb.clone();
-        row = row.child(
-            div()
-                .id(format!("{}-{}", id_prefix, idx))
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if idx == selected { colors.primary } else { colors.border })
-                .when(idx == selected, |d| d.bg(colors.secondary))
-                .hover(|s| s.bg(colors.list_hover))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    cb(this, idx);
-                    cx.notify();
-                })),
-        );
-    }
-    row.into_any_element()
+    let text = cx.theme().colors.foreground;
+    let muted = ui::text_muted(cx);
+    let bg = ui::control_bg(cx);
+    let border = ui::stroke_strong_bg(cx);
+    let hover = ui::hover_bg(cx);
+    let hover_border = ui::stroke_strong_bg(cx);
+    let display = labels.get(selected).cloned().unwrap_or_default();
+    let anchor_cell: Rc<Cell<Option<(f32, f32, f32, f32)>>> = Rc::new(Cell::new(None));
+    let anchor_canvas = anchor_cell.clone();
+    let on_select: Rc<dyn Fn(&mut ToolsWindow, usize)> = Rc::new(on_select);
+    let on_select_click = on_select.clone();
+    let labels_click = labels.clone();
+    let selected_click = selected;
+    div()
+        .id(format!("select-{}", id_prefix))
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(30.))
+        .min_w(px(170.))
+        .px(px(10.))
+        .pr(px(8.))
+        .gap(px(8.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(text)
+        .text_size(px(12.))
+        .self_start()
+        .cursor_pointer()
+        .hover(move |st| st.bg(hover).border_color(hover_border))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(display))
+        .child(Icon::new(IconName::ChevronDown).small().text_color(muted))
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    anchor_canvas.set(Some((
+                        f32::from(bounds.left()),
+                        f32::from(bounds.top()),
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                    )));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+            this.open_dropdown = Some(ToolsDropdownState {
+                labels: labels_click.clone(),
+                selected: selected_click,
+                anchor: anchor_cell.get(),
+                on_select: on_select_click.clone(),
+            });
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 fn check_chip(
@@ -996,24 +1045,41 @@ fn check_chip(
     on_click: impl Fn(&mut ToolsWindow, &mut Context<ToolsWindow>) + 'static,
     cx: &mut Context<ToolsWindow>,
 ) -> AnyElement {
-    let colors = cx.theme().colors;
+    let accent = ui::accent_color(cx);
+    let on_accent = ui::on_accent(cx);
+    let border = if checked { accent } else { ui::stroke_strong_bg(cx) };
+    let bg = if checked { accent } else { ui::control_bg(cx) };
+    let hover = ui::hover_bg(cx);
     div()
         .id(id.to_string())
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.))
-        .px(px(6.))
+        .gap(px(7.))
+        .px(px(4.))
         .py(px(3.))
-        .rounded(px(5.))
-        .hover(|s| s.bg(colors.list_hover))
+        .rounded(px(4.))
+        .hover(move |st| st.bg(hover))
         .cursor_pointer()
         .text_size(px(12.))
         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
             on_click(this, cx);
             cx.notify();
         }))
-        .child(if checked { "☑" } else { "☐" })
+        .child(
+            div()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .text_size(px(11.))
+                .text_color(on_accent)
+                .child(if checked { "✓" } else { "" }),
+        )
         .child(label)
         .into_any_element()
 }
@@ -2134,10 +2200,11 @@ impl Render for ToolsWindow {
 
         let mut root = div()
             .id("tools-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background.opacity(0.94))
+            .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _w, cx| {
@@ -2167,6 +2234,98 @@ impl Render for ToolsWindow {
                     .child(center)
                     .child(right),
             );
+
+        // 工具页下拉框浮层
+        if let Some(d) = &self.open_dropdown {
+            let (ax, ay, aw, ah) = d.anchor.unwrap_or((230.0, 120.0, 170.0, 30.0));
+            let width = aw.max(170.0);
+            let vw = f32::from(viewport.width);
+            let vh = f32::from(viewport.height);
+            let list_h = d.labels.len() as f32 * 30.0 + 12.0;
+            let below = ay + ah + 4.0;
+            let x = ax.min(vw - width - 8.0).max(8.0);
+            let y = if below + list_h > vh - 8.0 {
+                (ay - 4.0 - list_h).max(8.0)
+            } else {
+                below
+            };
+            let item_hover = ui::hover_bg(cx);
+            let item_selected = ui::layer_strong(cx);
+            let accent = ui::accent_color(cx);
+            let option_text = colors.foreground;
+            root = root.child(
+                div()
+                    .id("tools-dropdown-backdrop")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        this.open_dropdown = None;
+                        cx.notify();
+                    })),
+            );
+            let mut list = div()
+                .id("tools-dropdown-list")
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(width))
+                .bg(ui::flyout_bg(cx))
+                .border_1()
+                .border_color(ui::stroke_strong_bg(cx))
+                .rounded(px(6.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            for (idx, label) in d.labels.iter().enumerate() {
+                let selected = idx == d.selected;
+                list = list.child(
+                    div()
+                        .id(format!("tools-dropdown-option-{}", idx))
+                        .relative()
+                        .h(px(30.))
+                        .px(px(10.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(4.))
+                        .text_size(px(12.))
+                        .text_color(option_text)
+                        .when(selected, move |st| st.bg(item_selected))
+                        .hover(move |st| st.bg(item_hover))
+                        .cursor_pointer()
+                        .when(selected, move |st| {
+                            st.child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(15.))
+                                    .rounded(px(1.5))
+                                    .bg(accent),
+                            )
+                        })
+                        .child(label.clone())
+                        .on_click(cx.listener({
+                            let on_select = d.on_select.clone();
+                            move |this, _: &ClickEvent, _w, cx| {
+                                let state = this.open_dropdown.take();
+                                if let Some(st) = state {
+                                    (st.on_select)(this, idx);
+                                }
+                                let _ = &on_select;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            root = root.child(list);
+        }
 
         // WiFi 右键菜单：查看密码和二维码 / 复制密码
         if let Some((pos, profile)) = self.wifi_menu.clone() {

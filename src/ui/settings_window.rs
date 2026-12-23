@@ -1,9 +1,9 @@
 //! 设置窗口：常规 / 外观 / 数据 / 启动器 / 待办 / 随手记 / 剪贴板 / 常用工具 / 壁纸 / 关于。
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::StatefulInteractiveElement as _;
@@ -35,6 +35,31 @@ enum ConfirmKind {
     ImportData,
     Restart,
     EnableCloud(bool, String, String),
+}
+
+/// 设置页自定义下拉框的弹出状态（参照 Argus select：点击触发按钮后在浮层展开列表，
+/// 选中项左侧带蓝色竖条标记，空间不足时向上翻转并自动限制在窗口内）。
+struct DropdownState {
+    id: String,
+    options: Vec<(String, bool)>,
+    anchor: Option<(f32, f32, f32, f32)>,
+    on_select: Rc<dyn Fn(&mut SettingsWindow, usize, &mut Context<SettingsWindow>)>,
+}
+
+fn settings_page_icon(page: SettingsPage) -> Arc<Image> {
+    let bytes: &[u8] = match page {
+        SettingsPage::General => include_bytes!("../../assets/Icons/常规_64.png"),
+        SettingsPage::Appearance => include_bytes!("../../assets/Icons/外观_64.png"),
+        SettingsPage::Data => include_bytes!("../../assets/Icons/数据备份和导入_64.png"),
+        SettingsPage::Launcher => include_bytes!("../../assets/Icons/启动器_64.png"),
+        SettingsPage::Todo => include_bytes!("../../assets/Icons/待办_64.png"),
+        SettingsPage::Note => include_bytes!("../../assets/Icons/随记_64.png"),
+        SettingsPage::Clipboard => include_bytes!("../../assets/Icons/剪贴板_64.png"),
+        SettingsPage::Tools => include_bytes!("../../assets/Icons/常用工具_64.png"),
+        SettingsPage::Wallpaper => include_bytes!("../../assets/Icons/必应每日壁纸_64.png"),
+        SettingsPage::About => include_bytes!("../../assets/Icons/关于_64.png"),
+    };
+    ui::png_image(bytes)
 }
 
 pub struct SettingsWindow {
@@ -75,6 +100,7 @@ pub struct SettingsWindow {
     import_checks: HashMap<String, bool>,
     update_downloaded: Option<PathBuf>,
     update_downloading_path: Option<std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>>,
+    open_dropdown: Option<DropdownState>,
     _subs: Vec<Subscription>,
 }
 
@@ -192,6 +218,7 @@ impl SettingsWindow {
             import_checks: HashMap::new(),
             update_downloaded: None,
             update_downloading_path: None,
+            open_dropdown: None,
             _subs: Vec::new(),
         };
         let inputs = [
@@ -362,6 +389,7 @@ impl SettingsWindow {
     pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.page = page;
         self.message = None;
+        self.open_dropdown = None;
         cx.notify();
     }
 
@@ -470,7 +498,10 @@ impl SettingsWindow {
             return;
         }
         if key == "escape" {
-            if self.confirm.is_some() {
+            if self.open_dropdown.is_some() {
+                self.open_dropdown = None;
+                cx.notify();
+            } else if self.confirm.is_some() {
                 self.confirm = None;
                 cx.notify();
             } else if self.import_open {
@@ -495,8 +526,8 @@ impl SettingsWindow {
             .mb(px(10.))
             .rounded(px(8.))
             .border_1()
-            .border_color(colors.border)
-            .bg(colors.group_box)
+            .border_color(ui::stroke_bg(cx))
+            .bg(ui::layer_bg(cx))
             .child(
                 div()
                     .flex()
@@ -511,13 +542,14 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(colors.muted_foreground)
+                            .text_color(ui::text_muted(cx))
                             .child(t(sub_key)),
                     ),
             )
             .child(content)
     }
 
+    /// Argus 风格开关（40×20，圆角轨道 + 12px 圆形滑块），选中为强调蓝。
     fn checkbox_el(
         &self,
         id: String,
@@ -525,53 +557,160 @@ impl SettingsWindow {
         checked: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let colors = cx.theme().colors;
+        let accent = ui::accent_color(cx);
+        let on_accent = ui::on_accent(cx);
+        let track_off = ui::window_bg(cx);
+        let border_off = ui::stroke_strong_bg(cx);
+        let knob_off = ui::text_muted(cx);
         div()
             .id(id)
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
-            .px(px(4.))
-            .py(px(2.))
-            .rounded(px(4.))
+            .gap(px(10.))
+            .py(px(3.))
             .cursor_pointer()
-            .hover(|s| s.bg(colors.list_hover))
-            .child(div().w(px(16.)).child(if checked { "☑" } else { "☐" }))
+            .child(
+                div()
+                    .relative()
+                    .w(px(40.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if checked { accent } else { border_off })
+                    .bg(if checked { accent } else { track_off })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(px(if checked { 23. } else { 3. }))
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(if checked { on_accent } else { knob_off }),
+                    ),
+            )
             .child(div().text_size(px(13.)).child(label))
     }
 
+    /// Argus 风格多选复选框（18×18 圆角方框，选中蓝底白勾），用于导出/导入/删除清单。
+    fn checkbox_list_el(
+        &self,
+        id: String,
+        label: String,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let accent = ui::accent_color(cx);
+        let on_accent = ui::on_accent(cx);
+        let border = if checked { accent } else { ui::stroke_strong_bg(cx) };
+        let bg = if checked { accent } else { ui::control_bg(cx) };
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(2.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(move |st| st.bg(ui::hover_bg(cx)))
+            .child(
+                div()
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .text_size(px(12.))
+                    .text_color(on_accent)
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(div().text_size(px(13.)).child(label))
+    }
+
+    /// Argus 风格下拉框（ComboBox）：显示当前选项 + 右侧 ChevronDown，
+    /// 点击后在窗口浮层展开完整选项列表（而非把下拉框改成复选框/芯片）。
     fn options_row(
         id_prefix: &str,
         options: Vec<(String, bool)>,
         on_select: impl Fn(&mut SettingsWindow, usize, &mut Context<SettingsWindow>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
-        let on_select = std::rc::Rc::new(on_select);
-        for (idx, (label, selected)) in options.into_iter().enumerate() {
-            let colors = cx.theme().colors;
-            let id = format!("{}-opt-{}", id_prefix, idx);
-            let cb = on_select.clone();
-            row = row.child(
-                div()
-                    .id(id)
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if selected { colors.primary } else { colors.border })
-                    .when(selected, |d| d.bg(colors.secondary))
-                    .hover(|s| s.bg(colors.list_hover))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        cb(this, idx, cx);
-                    })),
-            );
-        }
-        row.into_any_element()
+        let selected = options
+            .iter()
+            .find(|(_, sel)| *sel)
+            .map(|(label, _)| label.clone())
+            .unwrap_or_default();
+        let id = id_prefix.to_string();
+        let anchor_cell: Rc<Cell<Option<(f32, f32, f32, f32)>>> = Rc::new(Cell::new(None));
+        let anchor_canvas = anchor_cell.clone();
+        let on_select: Rc<dyn Fn(&mut SettingsWindow, usize, &mut Context<SettingsWindow>)> =
+            Rc::new(on_select);
+        let on_select_click = on_select.clone();
+        let options_click = options.clone();
+        let id_click = id.clone();
+        let text = cx.theme().colors.foreground;
+        let muted = ui::text_muted(cx);
+        let bg = ui::control_bg(cx);
+        let border = ui::stroke_strong_bg(cx);
+        let hover = ui::hover_bg(cx);
+        let hover_border = ui::stroke_strong_bg(cx);
+        div()
+            .id(format!("select-{}", id))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(32.))
+            .min_w(px(180.))
+            .px(px(11.))
+            .pr(px(8.))
+            .gap(px(8.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(text)
+            .text_size(px(13.))
+            .self_start()
+            .cursor_pointer()
+            .hover(move |st| st.bg(hover).border_color(hover_border))
+            .child(div().flex_1().min_w(px(0.)).truncate().child(selected))
+            .child(Icon::new(IconName::ChevronDown).small().text_color(muted))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        anchor_canvas.set(Some((
+                            f32::from(bounds.left()),
+                            f32::from(bounds.top()),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        )));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                if this.open_dropdown.as_ref().is_some_and(|d| d.id == id_click) {
+                    this.open_dropdown = None;
+                } else {
+                    this.open_dropdown = Some(DropdownState {
+                        id: id_click.clone(),
+                        options: options_click.clone(),
+                        anchor: anchor_cell.get(),
+                        on_select: on_select_click.clone(),
+                    });
+                }
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn stepper(
@@ -1060,7 +1199,7 @@ impl SettingsWindow {
             let checked = *self.export_checks.get(key).unwrap_or(&false);
             let key = key.to_string();
             export_col = export_col.child(
-                self.checkbox_el(format!("export-{}", key), t(label_key), checked, cx)
+                self.checkbox_list_el(format!("export-{}", key), t(label_key), checked, cx)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         let entry = this.export_checks.entry(key.clone()).or_insert(false);
                         *entry = !*entry;
@@ -1124,7 +1263,7 @@ impl SettingsWindow {
                 };
                 let k = key.clone();
                 checks = checks.child(
-                    self.checkbox_el(format!("import-{}", key), label, checked, cx)
+                    self.checkbox_list_el(format!("import-{}", key), label, checked, cx)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             let entry = this.import_checks.entry(k.clone()).or_insert(false);
                             *entry = !*entry;
@@ -1171,7 +1310,7 @@ impl SettingsWindow {
             let checked = *self.delete_checks.get(key).unwrap_or(&false);
             let key = key.to_string();
             delete_col = delete_col.child(
-                self.checkbox_el(format!("delete-{}", key), t(label_key), checked, cx)
+                self.checkbox_list_el(format!("delete-{}", key), t(label_key), checked, cx)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         let entry = this.delete_checks.entry(key.clone()).or_insert(false);
                         *entry = !*entry;
@@ -2293,25 +2432,87 @@ impl Render for SettingsWindow {
             (SettingsPage::Wallpaper, "Settings.Wallpaper"),
             (SettingsPage::About, "Settings.About"),
         ];
-        let mut nav = div().id("settings-nav").w(px(190.)).flex_shrink_0().flex().flex_col().gap(px(2.)).p(px(6.));
+        let selected_idx = pages
+            .iter()
+            .position(|(p, _)| *p == self.page)
+            .unwrap_or(0);
+        // 参照 Argus `section_rail`：选中背景卡片 + 蓝色 3×18 竖条，随页面切换在
+        // Fluent move 曲线上滑动（250ms）；图标 + 文本与 Argus 侧边导航一致。
+        let nav_item_h = 36.0f32;
+        let nav_gap = 2.0f32;
+        let mark_y = gpui_kit::base::motion::transition(
+            SharedString::from("settings-nav-mark"),
+            selected_idx as f32 * (nav_item_h + nav_gap),
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(250)),
+            window,
+            cx,
+        );
+        let accent = ui::accent_color(cx);
+        let hover = ui::hover_bg(cx);
+        let nav_mark_bg = ui::layer_strong(cx);
+        let nav_mark_border = ui::stroke_strong_bg(cx);
+        let nav_text = colors.foreground;
+        let nav_muted = ui::text_muted(cx);
+        let mut nav = div()
+            .id("settings-nav")
+            .relative()
+            .w(px(208.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(nav_gap))
+            .p(px(8.))
+            .border_r_1()
+            .border_color(ui::stroke_bg(cx))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(6.))
+                    .right(px(6.))
+                    .top(px(8. + mark_y))
+                    .h(px(nav_item_h))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(nav_mark_border)
+                    .bg(nav_mark_bg)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(9.))
+                            .w(px(3.))
+                            .h(px(18.))
+                            .rounded(px(1.5))
+                            .bg(accent),
+                    ),
+            );
         for (page, label_key) in pages {
             let selected = self.page == page;
+            let icon = settings_page_icon(page);
             nav = nav.child(
                 div()
                     .id(format!("nav-{:?}", page as u8))
-                    .px(px(10.))
-                    .py(px(7.))
+                    .relative()
+                    .h(px(nav_item_h))
+                    .px(px(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
                     .rounded(px(6.))
-                    .text_size(px(14.))
+                    .text_size(px(13.))
+                    .text_color(if selected { nav_text } else { nav_muted })
+                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(!selected, |d| d.hover(move |st| st.bg(hover).text_color(nav_text)))
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(colors.secondary).font_weight(FontWeight::SEMIBOLD))
-                    .hover(|s| s.bg(colors.list_hover))
+                    .child(img(icon).w(px(18.)).h(px(18.)).flex_shrink_0())
+                    .child(t(label_key))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         this.page = page;
                         this.message = None;
+                        this.open_dropdown = None;
                         cx.notify();
-                    }))
-                    .child(t(label_key)),
+                    })),
             );
         }
 
@@ -2326,10 +2527,11 @@ impl Render for SettingsWindow {
 
         let mut root = div()
             .id("settings-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background.opacity(0.94))
+            .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.on_key_down(event, cx);
@@ -2344,6 +2546,96 @@ impl Render for SettingsWindow {
                     .child(nav)
                     .child(content),
             );
+
+        // 下拉框浮层（窗口级，位于内容之上、弹窗之下）
+        if let Some(dropdown) = &self.open_dropdown {
+            let (ax, ay, aw, ah) = dropdown.anchor.unwrap_or((60.0, 90.0, 180.0, 32.0));
+            let width = aw.max(180.0);
+            let vw = f32::from(viewport.width);
+            let vh = f32::from(viewport.height);
+            let list_h = dropdown.options.len() as f32 * 32.0 + 12.0;
+            let below = ay + ah + 4.0;
+            let x = ax.min(vw - width - 8.0).max(8.0);
+            let y = if below + list_h > vh - 8.0 {
+                (ay - 4.0 - list_h).max(8.0)
+            } else {
+                below
+            };
+            let list_bg = ui::flyout_bg(cx);
+            let list_border = ui::stroke_strong_bg(cx);
+            let item_hover = ui::hover_bg(cx);
+            let item_selected_bg = ui::hover_bg(cx);
+            let option_text = colors.foreground;
+            root = root.child(
+                div()
+                    .id("settings-dropdown-backdrop")
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        this.open_dropdown = None;
+                        cx.notify();
+                    })),
+            );
+            let mut list = div()
+                .id("settings-dropdown-list")
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(width))
+                .bg(list_bg)
+                .border_1()
+                .border_color(list_border)
+                .rounded(px(6.))
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            for (idx, (label, selected)) in dropdown.options.iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(format!("settings-dropdown-option-{}", idx))
+                        .relative()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(4.))
+                        .text_size(px(13.))
+                        .text_color(option_text)
+                        .when(*selected, move |d| d.bg(item_selected_bg))
+                        .hover(move |st| st.bg(item_hover))
+                        .cursor_pointer()
+                        .when(*selected, move |d| {
+                            d.child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(16.))
+                                    .rounded(px(1.5))
+                                    .bg(accent),
+                            )
+                        })
+                        .child(label.clone())
+                        .on_click(cx.listener({
+                            let on_select = dropdown.on_select.clone();
+                            let idx = idx;
+                            move |this, _: &ClickEvent, _window, cx| {
+                                this.open_dropdown = None;
+                                on_select(this, idx, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            root = root.child(list);
+        }
 
         // 消息弹窗
         if let Some((title, message)) = &self.message {

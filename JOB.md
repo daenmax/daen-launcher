@@ -1,5 +1,34 @@
 > 该文件是项目的"长期记忆"，每次完成一轮需求后都要更新。
 
+## 最新变更（2026-12-23 第六十九轮：严格参考 Argus 修复 UI/拖拽/亚克力/数据）
+
+### 项目理解补充
+- 用户要求 UI 严格参考 `D:\code\temp\Argus`（同为 GPUI Kit 1.0.0）：Fluent/半透明表面、原生标题栏拖动、设置侧边栏滑动指示条、Select 下拉框、Switch 开关、弹出层避让。
+
+### 本轮改动（针对用户反馈逐条修复）
+- **亚克力/云母**：新增 `platform::apply_window_backdrop`，按 C# `BackdropService` 语义：
+  - 亚克力：关闭 DWM SystemBackdrop(type 1) + GPUI `WindowBackgroundAppearance::Blurred`（SetWindowCompositionAttribute ACRYLICBLURBEHIND），产生真正模糊亚克力（单用 Win11 `DWMSBT_TRANSIENTWINDOW` 在透明 swapchain 上只透明不模糊）。
+  - 云母：DWM `DWMWA_SYSTEMBACKDROP_TYPE=2`，旧系统回退 Blurred；同时设置 `DWMWA_USE_IMMERSIVE_DARK_MODE` 与圆角。
+  - 参照 Argus `ProductSurface` 注册 `ui::install_root_surface`，清掉 gpui-component 默认 RootPlugin 的不透明根背景；窗口根节点改为透明（`ui::window_bg`），卡片/菜单/控件改用 Argus `theme.json` 风格的半透明 `layer/control/flyout/hover/stroke` 色。
+- **窗口拖动**：所有窗口改用 Argus `caption::title_row` 方案：标题内容区 `window_control_area(WindowControlArea::Drag)`（Windows 原生 HTCAPTION，双击最大化），最小化/最大化/关闭用原生 Min/Max/Close；主窗口标题栏重写为左 Drag 区 + 设置/关闭按钮。此前 `window.start_window_move()` 在 Windows 后端未生效导致全部窗口不能拖。
+- **设置侧边栏**：参照 Argus `section_rail`：208px 侧栏、每项 36px 高、页面图标（assets/Icons 对应图标）+ 文本、选中项圆角描边卡片 + 左侧 3×18 蓝色竖条；指示块用 `gpui_kit::base::motion::transition` 250ms Fluent move 曲线随页面切换滑动；切换页面关闭下拉框。
+- **下拉框与复选框/开关**：
+  - 设置页所有 `options_row` 由平铺芯片改成 Argus 风格 ComboBox：显示当前值 + ChevronDown，点击在窗口级浮层展开选项（带蓝色竖条选中标记、hover、窗口内/向上翻转避让、Esc/遮罩关闭）；保留原有 `on_select` 回调不动业务逻辑。
+  - 设置布尔项 `checkbox_el` 改成 Argus 风格 40×20 开关（蓝底+12px 圆形滑块）；导出/导入/删除清单用 18×18 圆角复选方框（蓝底白勾）。
+  - 工具页 `option_chips` 同样改成下拉浮层；`check_chip` 改成 Argus 风格方形复选框。
+- **更多功能菜单**：主窗口菜单统一做视口避让（空间不足向上/向左翻转），添加项目子菜单也按视口翻转；移除“更多功能”按钮 tooltip（打开菜单后会遮住菜单项）。
+- **数据为空问题**：排查发现 `build/data/config/settings.json` 是默认配置（旧配置缺失/被默认生成），而 `build/data` 其余旧数据（launcher/clipboard/icon 等）正常；已将 `D:\Program Files\DaenLauncher\data\config\settings.json` 旧配置恢复到 `build/data/config/settings.json`（当前默认配置已备份到 `.trash/build_data_default_config_20261223/`）。注意旧配置 `StartBehavior=Hide`，启动后需托盘/Alt+1 呼出；本次未删除 `build/data`。
+
+### 验证证据
+- Debug 实机（截图）：主窗口与设置窗口呈现模糊亚克力且数据（5 个分类/默认与分析项目）正常加载；设置侧边栏显示图标/蓝色竖条；语言下拉框展开显示 English/简体中文并带蓝色选中条；开机自启动为 Argus 风格开关；主窗口“更多功能”菜单在底部向上展开不被裁切。
+- 拖动实测：主窗口标题栏拖动 `1295,735 → 1395,685`；设置窗口 `704,283 → 784,331`，均成功。
+- 工具栏/原生控件：`WindowControlArea::Drag` 由 GPUI `on_hit_test_window_control` 命中，鼠标事件不再依赖未实现的 `start_window_move`。
+
+### 未完/注意
+- 需最终 `build.bat` 重建 `build/DaenLauncher.exe` 并提交 `main`。
+- 旧配置开启云同步（daen-todo/daen-note）与自动切换壁纸；调试启动时已按原配置执行自动壁纸并在系统弹出 toast（功能正常）。
+- 若用户希望双击 exe 直接显示主窗口，可把设置“软件启动后”改为“显示”（原 C# 配置为“隐藏”）。
+
 ## 最新变更（2026-12-23 第六十八轮：对照 C# 全量补齐 + 实机验证，版本 2.0.0）
 
 ### 本轮改动（按 `archive/csharp` 行为逐项对齐）

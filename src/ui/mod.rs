@@ -34,6 +34,80 @@ pub fn resolved_dark(mode: crate::models::ThemeMode) -> bool {
     }
 }
 
+fn solid_rgba(v: u32) -> Hsla {
+    Hsla::from(rgba(v))
+}
+
+/// 参照 Argus fluent 半透明表面体系：窗口根背景透明，让 DWM 亚克力/云母透出来；
+/// 卡片/控件使用低透明度白色或黑色叠加层，深浅色都保持清晰对比。
+pub fn is_dark(cx: &App) -> bool {
+    cx.theme().mode == ThemeMode::Dark
+}
+
+pub fn accent_color(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0x4cc2ffff) } else { solid_rgba(0x0067c0ff) }
+}
+
+pub fn on_accent(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0x00213bff) } else { solid_rgba(0xffffffff) }
+}
+
+pub fn window_bg(_cx: &App) -> Hsla {
+    solid_rgba(0x00000000)
+}
+
+pub fn layer_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff0d) } else { solid_rgba(0xffffff8c) }
+}
+
+pub fn layer_strong(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff1a) } else { solid_rgba(0xffffffc7) }
+}
+
+pub fn control_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff0f) } else { solid_rgba(0xffffffb8) }
+}
+
+pub fn hover_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff0c) } else { solid_rgba(0x0000000a) }
+}
+
+pub fn hover_strong_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff14) } else { solid_rgba(0x0000000f) }
+}
+
+pub fn press_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff08) } else { solid_rgba(0x00000012) }
+}
+
+pub fn stroke_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff12) } else { solid_rgba(0x00000013) }
+}
+
+pub fn stroke_strong_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xffffff20) } else { solid_rgba(0x00000024) }
+}
+
+pub fn flyout_bg(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0x282930f2) } else { solid_rgba(0xfafafce8) }
+}
+
+pub fn text_muted(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xa9adbbff) } else { solid_rgba(0x5b5f6dff) }
+}
+
+pub fn text_faint(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0x6f7384ff) } else { solid_rgba(0x8e92a0ff) }
+}
+
+pub fn danger_color(cx: &App) -> Hsla {
+    if is_dark(cx) { solid_rgba(0xff6a5cff) } else { solid_rgba(0xc42b1cff) }
+}
+
+pub fn on_danger(_cx: &App) -> Hsla {
+    solid_rgba(0xffffffff)
+}
+
 pub fn logo_image(size: u32) -> Arc<Image> {
     static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
     let _ = size;
@@ -77,7 +151,9 @@ pub fn png_image(bytes: &[u8]) -> Arc<Image> {
     })
 }
 
-/// 按设置应用主题与窗口材质。
+/// 按设置应用主题与窗口材质（参考 Argus + WinUI BackdropService）：
+/// 亚克力用 DWM DWMSBT_TRANSIENTWINDOW(3)，云母用 DWMSBT_MAINWINDOW(2)；
+/// Windows 10 不支持 DWM SystemBackdrop 时回退 GPUI Blurred 兼容亚克力。
 pub fn apply_theme_and_backdrop(window: &mut Window, cx: &mut App) {
     let settings = crate::state::try_host()
         .map(|h| h.settings_snapshot())
@@ -92,18 +168,50 @@ pub fn apply_theme_and_backdrop(window: &mut Window, cx: &mut App) {
         Some(window),
         cx,
     );
-    let appearance = match settings.backdrop {
-        crate::models::BackdropKind::Mica => WindowBackgroundAppearance::MicaBackdrop,
-        crate::models::BackdropKind::Acrylic => WindowBackgroundAppearance::Blurred,
-    };
-    window.set_background_appearance(appearance);
+    let acrylic = settings.backdrop == crate::models::BackdropKind::Acrylic;
     let hwnd = crate::platform::hwnd_of(window);
+    let dwm_ok = hwnd
+        .map(|hwnd| crate::platform::apply_window_backdrop(hwnd, acrylic, dark))
+        .unwrap_or(false);
+    if acrylic {
+        // 参照 WinUI DesktopAcrylicController 的效果：关闭 DWM backdrop，
+        // 使用 GPUI 的 Blurred → SetWindowCompositionAttribute(ACRYLICBLURBEHIND)，
+        // 在透明根表面下产生真正的模糊亚克力（不是仅透明）。
+        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+    } else if dwm_ok {
+        window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+    } else {
+        // 旧版 Windows（< 22621）：Mica 不支持时按 C# 版回退亚克力
+        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+    }
     if let Some(hwnd) = hwnd {
         crate::platform::apply_app_icon(hwnd);
     }
 }
 
 /// 注册“关闭窗口 = 隐藏到后台”的拦截（退出应用时放行）。
+/// 参照 Argus `ProductSurface`：gpui-component 的默认 RootPlugin 会把根表面
+/// 刷成不透明主题背景，遮住 DWM 亚克力/云母。注册此插件把根表面清成透明，
+/// 才能让 `WindowBackgroundAppearance` + DWM SystemBackdrop 透出来。
+struct AppSurface;
+impl Render for AppSurface {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+impl gpui_kit::base::RootPlugin for AppSurface {
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, _cx: &mut App) {
+        use gpui_kit::Refineable as _;
+        surface
+            .style()
+            .refine(&StyleRefinement::default().bg(transparent_black()));
+    }
+}
+
+pub fn install_root_surface(cx: &mut App) {
+    gpui_kit::base::Root::register_plugin(cx, |_, _| AppSurface);
+}
+
 pub fn install_hide_on_close<T: 'static>(window: &mut Window, cx: &mut Context<T>) {
     window.on_window_should_close(cx, |window, _cx| {
         let exiting = crate::state::try_host()
@@ -126,19 +234,19 @@ pub enum TitleButtons {
     Full,
 }
 
-/// 自绘 48px 标题栏（含 logo、标题、窗口控制按钮区域）。
+/// 参照 Argus `caption::title_row`：标题内容区使用原生 `WindowControlArea::Drag`
+/// （Windows 命中测试返回 HTCAPTION，系统直接处理拖动/双击最大化），
+/// 最小化/最大化/关闭使用原生 Min/Max/Close 命中区域。
 pub fn title_bar(
     title: &str,
     buttons: TitleButtons,
     cx: &mut App,
 ) -> impl IntoElement {
     let colors = cx.theme().colors;
-    let show_logo = true;
-    let control_w = match buttons {
-        TitleButtons::CloseOnly => 46.0,
-        TitleButtons::Full => 138.0,
-    };
-    div()
+    let hover = hover_bg(cx);
+    let close_hover = Hsla::from(rgba(0xc42b1cff));
+    let close_fg = on_danger(cx);
+    let mut bar = div()
         .id("title-bar")
         .flex()
         .flex_row()
@@ -146,26 +254,19 @@ pub fn title_bar(
         .w_full()
         .h(px(TITLE_BAR_HEIGHT))
         .flex_shrink_0()
-        .bg(colors.background.opacity(0.0))
-        .on_mouse_down(MouseButton::Left, move |_, window, _| {
-            window.start_window_move();
-        })
         .child(
             div()
+                .id("title-drag-area")
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
                 .pl(px(12.))
+                .h_full()
                 .flex_1()
-                .when(show_logo, |this| {
-                    this.child(
-                        img(logo_image(64))
-                            .w(px(20.))
-                            .h(px(20.))
-                            .flex_shrink_0(),
-                    )
-                })
+                .min_w(px(0.))
+                .window_control_area(WindowControlArea::Drag)
+                .child(img(logo_image(64)).w(px(20.)).h(px(20.)).flex_shrink_0())
                 .child(
                     div()
                         .text_size(px(13.))
@@ -173,63 +274,59 @@ pub fn title_bar(
                         .text_color(colors.foreground)
                         .child(title.to_string()),
                 ),
-        )
-        .when(buttons == TitleButtons::Full, |this| {
-            this.child(
-                div()
-                    .id("win-min")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(46.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Min)
-                    .hover(|s| s.bg(colors.secondary))
-                    .child(Icon::new(IconName::WindowMinimize).small()),
-            )
-            .child(
-                div()
-                    .id("win-max")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(46.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Max)
-                    .hover(|s| s.bg(colors.secondary))
-                    .child(Icon::new(IconName::WindowMaximize).small()),
-            )
-            .child(
-                div()
-                    .id("win-close")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(46.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Close)
-                    .hover(|s| s.bg(Hsla::from(rgba(0xc42b1cff))))
-                    .child(Icon::new(IconName::WindowClose).small()),
-            )
-        })
-        .when(buttons == TitleButtons::CloseOnly, |this| {
-            this.child(
+        );
+    let caption = |id: &'static str, area: WindowControlArea, glyph: IconName| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h(px(32.))
+            .flex_shrink_0()
+            .window_control_area(area)
+            .text_color(colors.foreground)
+            .hover(move |s| s.bg(hover))
+            .child(Icon::new(glyph).small())
+    };
+    match buttons {
+        TitleButtons::Full => {
+            bar = bar
+                .child(caption("win-min", WindowControlArea::Min, IconName::WindowMinimize))
+                .child(caption("win-max", WindowControlArea::Max, IconName::WindowMaximize))
+                .child(
+                    div()
+                        .id("win-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(46.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .window_control_area(WindowControlArea::Close)
+                        .text_color(colors.foreground)
+                        .hover(move |s| s.bg(close_hover).text_color(close_fg))
+                        .child(Icon::new(IconName::WindowClose).small()),
+                );
+        }
+        TitleButtons::CloseOnly => {
+            bar = bar.child(
                 div()
                     .id("win-close")
                     .flex()
                     .items_center()
                     .justify_center()
                     .w(px(46.))
-                    .h_full()
+                    .h(px(32.))
+                    .flex_shrink_0()
                     .window_control_area(WindowControlArea::Close)
-                    .hover(|s| s.bg(Hsla::from(rgba(0xc42b1cff))))
+                    .text_color(colors.foreground)
+                    .hover(move |s| s.bg(close_hover).text_color(close_fg))
                     .child(Icon::new(IconName::WindowClose).small()),
-            )
-        })
-        .when(buttons == TitleButtons::Full, |this| {
-            let _ = control_w;
-            this
-        })
+            );
+        }
+    }
+    bar
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -249,7 +249,7 @@ impl Render for ClipboardWindow {
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background.opacity(0.94))
+            .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| this.on_key_down(event, cx)))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx));

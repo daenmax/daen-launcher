@@ -447,6 +447,7 @@ fn create_main_window(cx: &mut App) {
 /// 启动应用 UI 与服务（在 gpui application run 闭包中调用）。
 pub fn start_ui(cx: &mut App) {
     gpui_kit::init(cx);
+    crate::ui::install_root_surface(cx);
     crate::platform::tray::start();
     let host = crate::state::host().clone();
     crate::services::clipboard_service::start_monitor(host.clone());

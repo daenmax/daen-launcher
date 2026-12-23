@@ -1184,6 +1184,8 @@ impl MainWindow {
         let h_margin = settings.item_horizontal_spacing / 2.0;
         let v_margin = settings.item_vertical_spacing / 2.0;
         let align = settings.item_content_alignment;
+        let item_hover_bg = ui::layer_strong(cx);
+        let item_hover_border = ui::stroke_strong_bg(cx);
         let button = div()
             .id(format!("item-{}", item.id))
             .flex()
@@ -1193,9 +1195,9 @@ impl MainWindow {
             .rounded(px(6.))
             .border_1()
             .border_color(colors.border.opacity(0.35))
-            .bg(colors.group_box.opacity(0.75))
+            .bg(ui::layer_bg(cx))
             .cursor_pointer()
-            .hover(|s| s.bg(colors.list_hover).border_color(colors.border))
+            .hover(move |s| s.bg(item_hover_bg).border_color(item_hover_border))
             .when(list_mode, |d| d.w_full())
             .when(!list_mode, |d| d.w(px(cell_w as f32)).min_h(px(48.)))
             .when(align == ItemHorizontalAlignment::Left, |d| d.justify_start())
@@ -1617,10 +1619,7 @@ impl MainWindow {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(colors.list_hover))
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(t("Main.MoreFeatures"))
-                            .build(window, cx)
-                    })
+                    // 不挂 tooltip：点击后菜单与按钮重叠，tooltip 会遮住菜单选项
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                         this.menu = Some(MenuState {
                             pos: event.position,
@@ -1758,8 +1757,9 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_menu(&self, menu: MenuState, data: &LauncherData, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu(&self, menu: MenuState, data: &LauncherData, viewport: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors;
+        let menu_hover_bg = ui::hover_bg(cx);
         let mut items: Vec<(String, Box<dyn Fn(&mut MainWindow, &mut Context<MainWindow>)>)> =
             Vec::new();
         match &menu.kind {
@@ -2010,19 +2010,29 @@ impl MainWindow {
                 }
             }
         }
+        // 参照 Argus 弹层避让：优先在指针处展开，空间不足时向左/向上翻转，
+        // 避免"更多功能"在底部被窗口裁掉或只能向下展开。
+        let panel_w = 196.0f32;
+        let menu_h = (items.len() as f32 * 30.0 + 12.0).max(36.0);
+        let raw_x = f32::from(menu.pos.x);
+        let raw_y = f32::from(menu.pos.y);
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let menu_x = if raw_x + panel_w > vw - 6.0 { (vw - panel_w - 6.0).max(6.0) } else { raw_x.max(6.0) };
+        let menu_y = if raw_y + menu_h > vh - 6.0 { (raw_y - menu_h).max(6.0) } else { raw_y.max(6.0) };
         let mut panel = div()
             .absolute()
-            .left(menu.pos.x)
-            .top(menu.pos.y)
-            .min_w(px(180.))
-            .bg(colors.popover)
+            .left(px(menu_x))
+            .top(px(menu_y))
+            .w(px(panel_w))
+            .bg(ui::flyout_bg(cx))
             .border_1()
-            .border_color(colors.border)
-            .rounded(px(8.))
+            .border_color(ui::stroke_strong_bg(cx))
+            .rounded(px(6.))
             .p(px(4.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(px(1.))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let blank_sub = match &menu.kind {
@@ -2035,12 +2045,14 @@ impl MainWindow {
             panel = panel.child(
                 div()
                     .id(format!("menu-item-{}", idx))
+                    .h(px(30.))
                     .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
                     .text_size(px(13.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(colors.list_hover))
+                    .hover(move |s| s.bg(menu_hover_bg))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         if open_add_submenu {
                             // 打开子菜单，保留当前菜单
@@ -2060,21 +2072,24 @@ impl MainWindow {
         }
         // "添加项目"子菜单面板
         if blank_add_open && let Some(sub_id) = blank_sub {
-            let menu_pos = menu.pos;
+            let sub_w = 180.0f32;
+            let sub_h = 7.0 * 30.0 + 12.0;
+            let sub_left = if menu_x + panel_w + sub_w > vw - 6.0 { -sub_w + 4.0 } else { panel_w - 4.0 };
+            let sub_top = if menu_y + sub_h > vh - 6.0 { (vh - 6.0 - sub_h - menu_y).min(0.0) } else { 0.0 };
             let mut add_panel = div()
                 .id("menu-add-submenu")
                 .absolute()
-                .left(px(188.))
-                .top(px(0.))
-                .min_w(px(170.))
-                .bg(colors.popover)
+                .left(px(sub_left))
+                .top(px(sub_top))
+                .w(px(sub_w))
+                .bg(ui::flyout_bg(cx))
                 .border_1()
-                .border_color(colors.border)
-                .rounded(px(8.))
+                .border_color(ui::stroke_strong_bg(cx))
+                .rounded(px(6.))
                 .p(px(4.))
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(1.))
                 .occlude();
             for (idx, (key, kind)) in [
                 ("Main.Item.Add.Exe", "exe"),
@@ -2093,12 +2108,14 @@ impl MainWindow {
                 add_panel = add_panel.child(
                     div()
                         .id(format!("menu-add-item-{}", idx))
+                        .h(px(30.))
                         .px(px(10.))
-                        .py(px(6.))
-                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
                         .text_size(px(13.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(colors.list_hover))
+                        .hover(move |s| s.bg(menu_hover_bg))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             this.menu = None;
                             this.pending_action = Some(PendingAction::AddFromMenu {
@@ -2788,9 +2805,13 @@ impl Render for MainWindow {
         let title = self.title();
         let viewport = window.viewport_size();
         let right_width = (f32::from(viewport.width) as f64 - self.left_pane_width - 16.0).max(100.0);
-        let panel_bg = colors.background.opacity(0.94);
+        let panel_bg = ui::window_bg(cx);
 
-        // 标题栏
+        // 标题栏：参照 Argus，内容区注册原生 Drag 命中区（系统处理拖动/双击最大化），
+        // 设置与关闭按钮独立于拖动区。
+        let main_title_hover = ui::hover_bg(cx);
+        let main_close_hover = ui::hsla_u32(0xc42b1cff);
+        let main_close_fg = ui::hsla_u32(0xffffffff);
         let title_bar = div()
             .id("main-titlebar")
             .flex()
@@ -2799,15 +2820,18 @@ impl Render for MainWindow {
             .w_full()
             .h(px(48.))
             .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
                 div()
+                    .id("main-title-drag")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.))
                     .pl(px(12.))
+                    .h_full()
                     .flex_1()
+                    .min_w(px(0.))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(img(ui::logo_image(64)).w(px(20.)).h(px(20.)).flex_shrink_0())
                     .child(
                         div()
@@ -2823,10 +2847,11 @@ impl Render for MainWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(40.))
-                    .h_full()
+                    .w(px(42.))
+                    .h(px(32.))
+                    .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(colors.secondary))
+                    .hover(move |s| s.bg(main_title_hover))
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(t("Main.SettingsTooltip"))
                             .build(window, cx)
@@ -2843,9 +2868,10 @@ impl Render for MainWindow {
                     .items_center()
                     .justify_center()
                     .w(px(46.))
-                    .h_full()
+                    .h(px(32.))
+                    .flex_shrink_0()
                     .window_control_area(WindowControlArea::Close)
-                    .hover(|s| s.bg(colors.secondary))
+                    .hover(move |s| s.bg(main_close_hover).text_color(main_close_fg))
                     .child(div().text_size(px(14.)).child("✕")),
             );
 
@@ -3072,7 +3098,7 @@ impl Render for MainWindow {
             root = root.child(self.render_search_overlay(query, results, cx));
         }
         if let Some(menu) = self.menu.clone() {
-            root = root.child(self.render_menu(menu, &data, cx));
+            root = root.child(self.render_menu(menu, &data, viewport, cx));
         }
         if self.dialog.is_some() {
             let panel_el = self.render_dialog(cx);

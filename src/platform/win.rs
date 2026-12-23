@@ -41,6 +41,45 @@ pub fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
+/// 设置 Windows 11 DWM SystemBackdrop：Mica 使用 DWMSBT_MAINWINDOW(2)；
+/// Acrylic 需关闭 DWM SystemBackdrop(1)，改由 GPUI `Blurred` 的
+/// SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND) 提供带模糊的亚克力
+/// （在 Win11 24H2+ 上 DWMSBT_TRANSIENTWINDOW 在透明 swapchain 窗口上只透明不模糊）。
+/// 同时设置沉浸式深色模式与圆角；Windows 10 上 DWM 属性失败返回 false。
+pub fn apply_window_backdrop(hwnd: HWND, acrylic: bool, dark: bool) -> bool {
+    use windows::Win32::{
+        Graphics::Dwm::{
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+        },
+    };
+    unsafe {
+        let dark_value = windows_core::BOOL(i32::from(dark));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_value as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<windows_core::BOOL>() as u32,
+        );
+        // DWMWCP_ROUND (2) 与 WinUI 窗口一致的圆角
+        let corner: u32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let backdrop: u32 = if acrylic { 1 } else { 2 };
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    }
+}
+
 pub fn system_locale_name() -> String {
     let mut buf = [0u16; 85];
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };

@@ -359,7 +359,7 @@ impl Render for WallpaperWindow {
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors.background.opacity(0.94))
+            .bg(ui::window_bg(cx))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, _cx| this.on_key_down(event)))
             .child(ui::title_bar(&title, ui::TitleButtons::Full, cx))
